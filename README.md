@@ -59,11 +59,31 @@ and the sccache folder from Microsoft Defender real-time scanning, or put them o
 ## Diagnostics
 
 ```powershell
-cargo run --release -- --probe C:\temp\mackup-probe
+cargo run --release -- --probe C:\temp\mackup-probe   # scan + read speed + real ZIP/originals exports, ZIP verified
+cargo run --release -- --bench-read                    # raw USB read throughput, 1-3 parallel readers
 ```
 
-Runs a headless self-test against the connected device. It scans the library, times
-thumbnails and raw reads, then runs real ZIP and originals exports and verifies the ZIP.
+## Measured on an iPhone 13 Pro (24,854 items, 117.6 GB)
+
+| | |
+|---|---|
+| Export speed (ZIP or originals) | 18.5-21 MB/s, the same as the raw device read speed (~25 MB/s USB 2.0 Lightning ceiling) |
+| Re-running a backup of 60 existing files | 0.1 s (all skipped) |
+| Library scan, driver cache warm | a few seconds |
+| Library scan, first time after plugging in | ~5 min. Apple's driver loads each folder's metadata from the phone; photos appear progressively while it runs |
+| Parallel readers | no gain (1 reader: 25.5 MB/s, 3 readers: 23.1 MB/s), so the exporter uses one pipelined reader |
+
+## Notes on Apple's Windows driver
+
+- **Keep the iPhone unlocked.** A locked phone makes the driver stall requests or abort them
+  (`0x800703E3`). Mackup retries and reconnects, but setting Auto-Lock to *Never* during a
+  backup avoids the pauses entirely.
+- **Never abandon a file stream part-way.** After a partial read, the driver fails the next
+  few requests (`0x8007001E` / `0x80042007`) and can lose its metadata cache. Mackup always
+  reads files to the end.
+- **Thumbnails come in sensor orientation, with no EXIF tag.** Mackup shows them immediately,
+  then, once the scan has finished, reads each visible photo's original to learn its EXIF
+  orientation and rotates the tile.
 
 ## Code layout
 
