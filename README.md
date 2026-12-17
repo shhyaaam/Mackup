@@ -93,5 +93,5 @@ cargo run --release -- --bench-read                    # raw USB read throughput
 | `src/workers.rs` | Background scan, thumbnail and file-browser threads (one device connection each). |
 | `src/export.rs` | The export engine: pipelined, verified, retried and atomic. |
 | `src/model.rs` | Data types, date grouping, naming helpers. |
-| `src/app.rs` | egui UI and the flat theme (`#CACACA` / `#252525` / `#22AADD`, each layer 10 units darker). |
+| `src/app.rs` | egui UI and the flat theme (`#DADADA` / `#252525` / `#22AADD`, each layer 5 units darker). |
 | `src/probe.rs` | `--probe` self-test. |

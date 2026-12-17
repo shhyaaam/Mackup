@@ -42,6 +42,9 @@ pub struct Session {
     pub browse_rx: Receiver<BrowseMsg>,
     /// Set while an export runs so thumbnails don't compete for USB bandwidth.
     pub pause_thumbs: Arc<AtomicBool>,
+    /// Set when the device lists files but won't send any data, even after reconnecting.
+    /// Apple's driver can get stuck like this; only unplugging the iPhone clears it.
+    pub transfer_stuck: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 }
 
@@ -56,6 +59,7 @@ impl Session {
         let stop = Arc::new(AtomicBool::new(false));
         let pause_thumbs = Arc::new(AtomicBool::new(false));
         let scanning = Arc::new(AtomicBool::new(true));
+        let transfer_stuck = Arc::new(AtomicBool::new(false));
 
         let (scan_tx, scan_rx) = unbounded();
         {
@@ -72,11 +76,11 @@ impl Session {
         let (thumb_tx, thumb_req_rx) = unbounded::<(String, String)>();
         let (thumb_res_tx, thumb_rx) = unbounded();
         {
-            let (id, stop, pause, ctx, scanning) =
-                (device.id.clone(), stop.clone(), pause_thumbs.clone(), ctx.clone(), scanning.clone());
+            let (id, stop, pause, ctx, scanning, stuck) =
+                (device.id.clone(), stop.clone(), pause_thumbs.clone(), ctx.clone(), scanning.clone(), transfer_stuck.clone());
             thread::Builder::new()
                 .name("mackup-thumbs".into())
-                .spawn(move || thumb_thread(&id, &stop, &pause, &scanning, &thumb_req_rx, &thumb_res_tx, &ctx))
+                .spawn(move || thumb_thread(&id, &stop, &pause, &scanning, &stuck, &thumb_req_rx, &thumb_res_tx, &ctx))
                 .expect("spawn thumbnail thread");
         }
 
@@ -90,7 +94,7 @@ impl Session {
                 .expect("spawn browse thread");
         }
 
-        Session { device, scan_rx, thumb_tx, thumb_rx, browse_tx, browse_rx, pause_thumbs, stop }
+        Session { device, scan_rx, thumb_tx, thumb_rx, browse_tx, browse_rx, pause_thumbs, transfer_stuck, stop }
     }
 }
 
@@ -206,6 +210,7 @@ fn thumb_thread(
     stop: &AtomicBool,
     pause: &AtomicBool,
     scanning: &AtomicBool,
+    stuck: &AtomicBool,
     rx: &Receiver<(String, String)>,
     tx: &Sender<(String, Option<egui::ColorImage>)>,
     ctx: &egui::Context,
@@ -216,6 +221,7 @@ fn thumb_thread(
     let mut to_orient: Vec<(String, image::DynamicImage)> = Vec::new();
     let mut orientations: HashMap<String, Orientation> = HashMap::new();
     let mut consecutive_failures = 0;
+    let mut failures_since_success = 0;
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -254,6 +260,16 @@ fn thumb_thread(
                 }
             } else {
                 consecutive_failures = 0;
+            }
+            if bytes.is_ok() {
+                failures_since_success = 0;
+                stuck.store(false, Ordering::Relaxed);
+            } else {
+                failures_since_success += 1;
+                if failures_since_success >= 12 {
+                    stuck.store(true, Ordering::Relaxed);
+                    ctx.request_repaint();
+                }
             }
             let img = bytes.ok().and_then(|b| decode_thumb(&b));
             let mut out = img.as_ref().map(to_color_image);

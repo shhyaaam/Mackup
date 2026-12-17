@@ -20,15 +20,16 @@ use crate::workers::{BrowseMsg, ScanMsg, Session};
 use crate::wpd::{self, DeviceInfo};
 
 // ---------------------------------------------------------------------------------------
-// Theme: minimal and flat. Every layer of depth is 10 RGB units darker than its parent.
+// Theme: minimal and flat. Every layer of depth is 5 RGB units darker than its parent.
 
 pub const FG: Color32 = Color32::from_rgb(0x25, 0x25, 0x25);
 pub const ACCENT: Color32 = Color32::from_rgb(0x22, 0xAA, 0xDD);
-const BASE: u8 = 0xCA;
+const BASE: u8 = 0xDA;
+const STEP: u8 = 5;
 
-/// Background colour for nesting depth `d` (0 = window background #CACACA).
+/// Background colour for nesting depth `d` (0 = window background #DADADA).
 pub fn layer(d: u8) -> Color32 {
-    let v = BASE.saturating_sub(10 * d);
+    let v = BASE.saturating_sub(STEP * d);
     Color32::from_rgb(v, v, v)
 }
 
@@ -1098,6 +1099,23 @@ impl eframe::App for MackupApp {
                 egui::CentralPanel::default()
                     .frame(Frame::new().fill(layer(0)).inner_margin(Margin::same(12)))
                     .show(ui, |ui| {
+                        if self.session.as_ref().is_some_and(|s| s.transfer_stuck.load(Ordering::Relaxed)) {
+                            Frame::new()
+                                .fill(Color32::from_rgb(0xB0, 0x30, 0x30))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(
+                                            "The iPhone is listing photos but not sending any data. Unplug it, plug it back in,                                              unlock it, then press Refresh.",
+                                        )
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                    );
+                                });
+                            ui.add_space(8.0);
+                        }
                         if let ScanState::Error(e) = &self.scan {
                             ui.label(RichText::new(format!("Could not read the device: {e}")).strong());
                             ui.label("Unlock the iPhone, tap “Trust”, then press Refresh.");
