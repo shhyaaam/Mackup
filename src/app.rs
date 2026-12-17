@@ -1108,7 +1108,7 @@ impl eframe::App for MackupApp {
                                     ui.set_width(ui.available_width());
                                     ui.label(
                                         RichText::new(
-                                            "The iPhone is listing photos but not sending any data. Unplug it, plug it back in,                                              unlock it, then press Refresh.",
+                                            "The iPhone is listing photos but not sending any data. Unplug it, plug it back in, unlock it, then press Refresh.",
                                         )
                                         .color(Color32::WHITE)
                                         .strong(),
