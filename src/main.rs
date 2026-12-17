@@ -1,0 +1,35 @@
+// Hide the console window in release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod export;
+mod model;
+mod probe;
+mod workers;
+mod wpd;
+
+fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--bench-read") {
+        if let Err(e) = probe::bench_read() {
+            eprintln!("bench failed: {e:#}");
+        }
+        return Ok(());
+    }
+    if args.get(1).map(String::as_str) == Some("--probe") {
+        let out = args.get(2).map(Into::into).unwrap_or_else(|| std::env::temp_dir().join("mackup-probe"));
+        if let Err(e) = probe::run(out) {
+            eprintln!("probe failed: {e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("Mackup")
+            .with_inner_size([1280.0, 820.0])
+            .with_min_inner_size([820.0, 520.0]),
+        ..Default::default()
+    };
+    eframe::run_native("Mackup", options, Box::new(|cc| Ok(Box::new(app::MackupApp::new(cc)))))
+}

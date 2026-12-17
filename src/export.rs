@@ -1,0 +1,501 @@
+//! The export engine: the part of Mackup that has to be fast and must never lose data.
+//!
+//! Design:
+//! * **Pipelined.** A reader thread pulls bytes off the iPhone while a writer thread
+//!   writes to disk, joined by a bounded channel (about 64 MB in flight). USB and disk
+//!   work overlap instead of taking turns.
+//! * **Atomic.** Originals are written to `*.mackup-part`, flushed, fsynced and then
+//!   renamed. A ZIP is built as `*.zip.part` and renamed only once its central directory
+//!   is written. A crash or unplug never leaves a half-written file under a real name.
+//! * **Verified and retried.** Each file's byte count is checked against the size the
+//!   device reports. A failed or short read is retried up to 3 times, reconnecting to
+//!   the device if needed. A failed ZIP entry is rolled back with `abort_file`.
+//! * **Incremental.** When exporting originals, files already in the destination with
+//!   the same size are skipped, so running a backup again only copies new photos.
+//! * **No recompression.** ZIP entries are *stored*: photos and videos are already
+//!   compressed, and deflate would only burn CPU.
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use anyhow::{Context, Result, anyhow};
+use chrono::{Datelike, Local, NaiveDateTime, TimeZone, Timelike};
+use crossbeam_channel::{Receiver, Sender, bounded};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+use crate::model::{Item, Kind, dated_dir, sanitize};
+use crate::wpd::{self, Conn};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Zip,
+    Originals,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// Everything in one folder.
+    Flat,
+    /// `YYYY/YYYY-MM/YYYY-MM-DD/`
+    Dated,
+    /// Mirror the device's folder structure (used by the Files tab).
+    KeepFolders,
+}
+
+pub struct Job {
+    pub device_id: String,
+    pub device_name: String,
+    /// Files and/or folders. Folders are expanded recursively.
+    pub sources: Vec<Item>,
+    pub dest: PathBuf,
+    pub format: Format,
+    pub layout: Layout,
+}
+
+#[derive(Default)]
+pub struct Outcome {
+    pub output: PathBuf,
+    pub errors: Vec<String>,
+    pub cancelled: bool,
+    pub fatal: Option<String>,
+    pub log_file: Option<PathBuf>,
+}
+
+pub struct Progress {
+    pub total_files: AtomicUsize,
+    pub done_files: AtomicUsize,
+    pub skipped_files: AtomicUsize,
+    pub failed_files: AtomicUsize,
+    pub total_bytes: AtomicU64,
+    pub done_bytes: AtomicU64,
+    pub current: Mutex<String>,
+    pub cancel: AtomicBool,
+    pub finished: AtomicBool,
+    pub outcome: Mutex<Option<Outcome>>,
+    pub started: Instant,
+}
+
+impl Progress {
+    fn new() -> Progress {
+        Progress {
+            total_files: AtomicUsize::new(0),
+            done_files: AtomicUsize::new(0),
+            skipped_files: AtomicUsize::new(0),
+            failed_files: AtomicUsize::new(0),
+            total_bytes: AtomicU64::new(0),
+            done_bytes: AtomicU64::new(0),
+            current: Mutex::new("Preparing…".into()),
+            cancel: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            outcome: Mutex::new(None),
+            started: Instant::now(),
+        }
+    }
+
+    fn set_current(&self, s: impl Into<String>) {
+        if let Ok(mut c) = self.current.lock() {
+            *c = s.into();
+        }
+    }
+}
+
+/// Start an export on background threads and return a handle for watching its progress.
+pub fn start(job: Job, on_update: impl Fn() + Send + Sync + 'static) -> Arc<Progress> {
+    let progress = Arc::new(Progress::new());
+    let p = progress.clone();
+    thread::Builder::new()
+        .name("mackup-export".into())
+        .spawn(move || {
+            wpd::com_init();
+            let outcome = run(&job, &p, &on_update).unwrap_or_else(|e| Outcome {
+                fatal: Some(format!("{e:#}")),
+                ..Default::default()
+            });
+            *p.outcome.lock().unwrap() = Some(outcome);
+            p.finished.store(true, Ordering::SeqCst);
+            on_update();
+        })
+        .expect("spawn export thread");
+    progress
+}
+
+struct Planned {
+    item: Item,
+    /// Relative output path using `/` separators.
+    rel: String,
+}
+
+enum Msg {
+    Begin { rel: String, size: u64, date: Option<NaiveDateTime> },
+    Chunk(Vec<u8>),
+    End { ok: bool },
+}
+
+fn run(job: &Job, p: &Progress, notify: &(impl Fn() + Send + Sync)) -> Result<Outcome> {
+    fs::create_dir_all(&job.dest).with_context(|| format!("creating {}", job.dest.display()))?;
+    let mut dev = Conn::open(&job.device_id)?;
+
+    // 1. Expand folders into a flat list of files, keeping each file's relative folder.
+    p.set_current("Listing files…");
+    let mut files: Vec<(Item, String)> = Vec::new();
+    for src in &job.sources {
+        if src.kind == Kind::Folder {
+            collect(&mut dev, src, &sanitize(&src.name), &mut files, p)?;
+        } else {
+            files.push((src.clone(), String::new()));
+        }
+    }
+
+    // 2. Plan output paths: unique (case-insensitively, as Windows requires) and sanitised.
+    let mut used: HashSet<String> = HashSet::new();
+    let mut plan = Vec::with_capacity(files.len());
+    for (item, folder) in files {
+        let dir = match job.layout {
+            Layout::Flat => String::new(),
+            Layout::Dated => dated_dir(item.date),
+            Layout::KeepFolders => folder,
+        };
+        let name = sanitize(&item.name);
+        let mut rel = join(&dir, &name);
+        let mut n = 1;
+        while !used.insert(rel.to_lowercase()) {
+            let (stem, ext) = split_ext(&name);
+            rel = join(&dir, &format!("{stem} ({n}){ext}"));
+            n += 1;
+        }
+        plan.push(Planned { item, rel });
+    }
+    p.total_files.store(plan.len(), Ordering::Relaxed);
+    p.total_bytes.store(plan.iter().map(|x| x.item.size).sum(), Ordering::Relaxed);
+    notify();
+
+    // 3. Start the writer.
+    let stamp = Local::now().format("%Y-%m-%d %H%M%S").to_string();
+    let (tx, rx) = bounded::<Msg>(32);
+    let (sink, output) = match job.format {
+        Format::Originals => (Sink::Files { root: job.dest.clone(), cur: None }, job.dest.clone()),
+        Format::Zip => {
+            let base = sanitize(&format!("Mackup {} {}", job.device_name, stamp));
+            let final_path = unique_path(&job.dest.join(format!("{base}.zip")));
+            let part = final_path.with_extension("zip.part");
+            let f = File::create(&part).with_context(|| format!("creating {}", part.display()))?;
+            let zip = ZipWriter::new(BufWriter::with_capacity(8 << 20, f));
+            (Sink::Zip { zip: Some(zip), part, final_path: final_path.clone() }, final_path)
+        }
+    };
+    let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    // 4. Read from the device and feed the writer (scoped: both threads end here).
+    let (write_failed, writer_result) = thread::scope(|s| {
+        let writer = s.spawn(|| writer_loop(sink, rx, p, &errors));
+        let wf = read_loop(job, p, &mut dev, &plan, tx, &errors, notify);
+        p.set_current("Finalising…");
+        notify();
+        (wf, writer.join())
+    });
+    let writer_result = writer_result.map_err(|_| anyhow!("writer thread panicked"))?;
+
+    let cancelled = p.cancel.load(Ordering::Relaxed);
+    let mut outcome = Outcome { output, cancelled, ..Default::default() };
+    match writer_result {
+        Ok(Some(final_zip)) => outcome.output = final_zip,
+        Ok(None) => {}
+        Err(e) => outcome.fatal = Some(format!("{e:#}")),
+    }
+    if write_failed && outcome.fatal.is_none() {
+        outcome.fatal = Some("the writer stopped unexpectedly".into());
+    }
+    outcome.errors = std::mem::take(&mut *errors.lock().unwrap());
+    if !outcome.errors.is_empty() || outcome.fatal.is_some() {
+        let log = job.dest.join(format!("Mackup errors {stamp}.txt"));
+        let mut text = format!("Mackup export {stamp}\nDevice: {}\n\n", job.device_name);
+        if let Some(f) = &outcome.fatal {
+            text += &format!("FATAL: {f}\n\n");
+        }
+        for e in &outcome.errors {
+            text += e;
+            text.push('\n');
+        }
+        if fs::write(&log, text).is_ok() {
+            outcome.log_file = Some(log);
+        }
+    }
+    Ok(outcome)
+}
+
+/// Pull every planned file off the device and stream it to the writer. Returns true if
+/// the writer went away (a fatal write error).
+fn read_loop(
+    job: &Job,
+    p: &Progress,
+    dev: &mut Conn,
+    plan: &[Planned],
+    tx: Sender<Msg>,
+    errors: &Mutex<Vec<String>>,
+    notify: &(impl Fn() + Send + Sync),
+) -> bool {
+    let mut write_failed = false;
+    'files: for f in plan {
+        if p.cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        p.set_current(f.item.name.clone());
+        notify();
+
+        // Incremental: an original already present with the same size is up to date.
+        if job.format == Format::Originals && f.item.size > 0 {
+            let target = job.dest.join(&f.rel);
+            if fs::metadata(&target).map(|m| m.len() == f.item.size).unwrap_or(false) {
+                p.skipped_files.fetch_add(1, Ordering::Relaxed);
+                p.done_bytes.fetch_add(f.item.size, Ordering::Relaxed);
+                continue;
+            }
+        }
+
+        let mut last_err = String::new();
+        let mut last_short: Option<u64> = None;
+        for attempt in 1..=4u32 {
+            if p.cancel.load(Ordering::Relaxed) {
+                break 'files;
+            }
+            if tx.send(Msg::Begin { rel: f.rel.clone(), size: f.item.size, date: f.item.date }).is_err() {
+                write_failed = true;
+                break 'files;
+            }
+            let mut sent = 0u64;
+            let res = dev.dev().read_file(&f.item.id, &p.cancel, |b| {
+                tx.send(Msg::Chunk(b.to_vec())).map_err(|_| anyhow!("writer stopped"))?;
+                sent += b.len() as u64;
+                p.done_bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
+                Ok(())
+            });
+            let verdict = match res {
+                // A short read is retried. If two attempts return the same byte count it is
+                // what the device actually serves (e.g. an on-the-fly format conversion), so
+                // accept it.
+                Ok(n) if f.item.size > 0 && n < f.item.size && last_short != Some(n) => {
+                    last_short = Some(n);
+                    Err(format!("short read: got {n} of {} bytes", f.item.size))
+                }
+                Ok(_) => Ok(()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            match verdict {
+                Ok(()) => {
+                    if tx.send(Msg::End { ok: true }).is_err() {
+                        write_failed = true;
+                        break 'files;
+                    }
+                    // Keep the byte counter honest when the device served a different size.
+                    let diff = sent as i64 - f.item.size as i64;
+                    if diff > 0 {
+                        p.total_bytes.fetch_add(diff as u64, Ordering::Relaxed);
+                    } else if diff < 0 {
+                        p.total_bytes.fetch_sub((-diff) as u64, Ordering::Relaxed);
+                    }
+                    continue 'files;
+                }
+                Err(e) => {
+                    let _ = tx.send(Msg::End { ok: false });
+                    p.done_bytes.fetch_sub(sent, Ordering::Relaxed);
+                    last_err = e;
+                    if p.cancel.load(Ordering::Relaxed) {
+                        break 'files;
+                    }
+                    thread::sleep(Duration::from_millis(400 * attempt as u64));
+                    // The connection may be wedged after a lock or USB hiccup; reopen it.
+                    let _ = dev.reconnect();
+                }
+            }
+        }
+        p.failed_files.fetch_add(1, Ordering::Relaxed);
+        p.done_bytes.fetch_add(f.item.size, Ordering::Relaxed); // keep the progress bar moving
+        errors.lock().unwrap().push(format!("{}: {}", f.rel, last_err));
+    }
+    write_failed
+}
+
+fn collect(dev: &mut Conn, folder: &Item, rel: &str, out: &mut Vec<(Item, String)>, p: &Progress) -> Result<()> {
+    if p.cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    p.set_current(format!("Listing {rel}…"));
+    let ids = dev.retry(|d| d.children(&folder.id)).with_context(|| format!("listing {rel}"))?;
+    for id in ids {
+        let item = dev.retry(|d| d.item(&id, &folder.id)).with_context(|| format!("reading {rel}/{id}"))?;
+        if item.kind == Kind::Folder {
+            let sub = join(rel, &sanitize(&item.name));
+            collect(dev, &item, &sub, out, p)?;
+        } else {
+            out.push((item, rel.to_string()));
+        }
+    }
+    Ok(())
+}
+
+enum Sink {
+    Files { root: PathBuf, cur: Option<OpenFile> },
+    Zip { zip: Option<ZipWriter<BufWriter<File>>>, part: PathBuf, final_path: PathBuf },
+}
+
+struct OpenFile {
+    w: BufWriter<File>,
+    part: PathBuf,
+    target: PathBuf,
+    date: Option<NaiveDateTime>,
+}
+
+/// Returns the final ZIP path in ZIP mode. An `Err` is fatal: the disk is full, the
+/// destination was removed, and so on. Cancelling the job stops the reader.
+fn writer_loop(
+    mut sink: Sink,
+    rx: Receiver<Msg>,
+    p: &Progress,
+    errors: &Mutex<Vec<String>>,
+) -> Result<Option<PathBuf>> {
+    let fatal = |e: anyhow::Error| -> anyhow::Error {
+        p.cancel.store(true, Ordering::SeqCst);
+        e
+    };
+    let mut current_rel = String::new();
+    for msg in rx.iter() {
+        match (&mut sink, msg) {
+            (Sink::Files { root, cur }, Msg::Begin { rel, date, .. }) => {
+                let target = root.join(rel.replace('/', "\\"));
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|e| fatal(anyhow!("creating folder: {e}")))?;
+                }
+                let part = PathBuf::from(format!("{}.mackup-part", target.display()));
+                let f = File::create(&part).map_err(|e| fatal(anyhow!("creating {}: {e}", part.display())))?;
+                *cur = Some(OpenFile { w: BufWriter::with_capacity(4 << 20, f), part, target, date });
+                current_rel = rel;
+            }
+            (Sink::Files { cur, .. }, Msg::Chunk(b)) => {
+                if let Some(o) = cur {
+                    o.w.write_all(&b).map_err(|e| fatal(anyhow!("writing {}: {e}", o.part.display())))?;
+                }
+            }
+            (Sink::Files { cur, .. }, Msg::End { ok }) => {
+                let Some(o) = cur.take() else { continue };
+                if !ok {
+                    drop(o.w);
+                    let _ = fs::remove_file(&o.part);
+                    continue;
+                }
+                match commit_file(o) {
+                    Ok(()) => {
+                        p.done_files.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        p.failed_files.fetch_add(1, Ordering::Relaxed);
+                        errors.lock().unwrap().push(format!("{current_rel}: {e:#}"));
+                    }
+                }
+            }
+            (Sink::Zip { zip, .. }, Msg::Begin { rel, size, date }) => {
+                let z = zip.as_mut().unwrap();
+                let mut opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Stored)
+                    .large_file(size == 0 || size >= 0xF000_0000);
+                if let Some(dt) = date.and_then(zip_time) {
+                    opts = opts.last_modified_time(dt);
+                }
+                z.start_file(rel.clone(), opts).map_err(|e| fatal(anyhow!("zip entry {rel}: {e}")))?;
+                current_rel = rel;
+            }
+            (Sink::Zip { zip, .. }, Msg::Chunk(b)) => {
+                zip.as_mut().unwrap().write_all(&b).map_err(|e| fatal(anyhow!("writing zip: {e}")))?;
+            }
+            (Sink::Zip { zip, .. }, Msg::End { ok }) => {
+                if ok {
+                    p.done_files.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    zip.as_mut().unwrap().abort_file().map_err(|e| fatal(anyhow!("rolling back {current_rel}: {e}")))?;
+                }
+            }
+        }
+    }
+
+    // Channel closed: the reader is done or cancelled. Finalise.
+    match sink {
+        Sink::Files { cur, .. } => {
+            if let Some(o) = cur {
+                drop(o.w);
+                let _ = fs::remove_file(&o.part);
+            }
+            Ok(None)
+        }
+        Sink::Zip { mut zip, part, final_path } => {
+            let z = zip.take().unwrap();
+            let bw = z.finish().map_err(|e| anyhow!("finishing zip: {e}"))?;
+            let f = bw.into_inner().map_err(|e| anyhow!("flushing zip: {}", e.error()))?;
+            f.sync_all().context("syncing zip to disk")?;
+            drop(f);
+            // A cancelled backup is still a valid archive of everything copied so far.
+            let final_path = if p.cancel.load(Ordering::Relaxed) {
+                let stem = final_path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                unique_path(&final_path.with_file_name(format!("{stem} (partial).zip")))
+            } else {
+                final_path
+            };
+            fs::rename(&part, &final_path).context("renaming finished zip")?;
+            Ok(Some(final_path))
+        }
+    }
+}
+
+fn commit_file(o: OpenFile) -> Result<()> {
+    let f = o.w.into_inner().map_err(|e| anyhow!("flushing: {}", e.error()))?;
+    f.sync_all().context("syncing to disk")?;
+    if let Some(t) = o.date.and_then(to_system_time) {
+        let _ = f.set_modified(t);
+    }
+    drop(f);
+    fs::rename(&o.part, &o.target).with_context(|| format!("renaming to {}", o.target.display()))?;
+    Ok(())
+}
+
+fn to_system_time(d: NaiveDateTime) -> Option<SystemTime> {
+    Local.from_local_datetime(&d).earliest().map(SystemTime::from)
+}
+
+fn zip_time(d: NaiveDateTime) -> Option<zip::DateTime> {
+    zip::DateTime::from_date_and_time(
+        u16::try_from(d.year()).ok()?,
+        d.month() as u8,
+        d.day() as u8,
+        d.hour() as u8,
+        d.minute() as u8,
+        d.second() as u8,
+    )
+    .ok()
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
+}
+
+fn split_ext(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    }
+}
+
+fn unique_path(p: &Path) -> PathBuf {
+    if !p.exists() {
+        return p.to_path_buf();
+    }
+    let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (2..)
+        .map(|n| p.with_file_name(format!("{stem} ({n}){ext}")))
+        .find(|c| !c.exists())
+        .unwrap()
+}
