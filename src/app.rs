@@ -543,6 +543,141 @@ fn toggle_switch(ui: &mut Ui, pal: &Palette, on: bool) -> Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+#[derive(Clone, Copy)]
+enum CardIcon {
+    Zip,
+    Files,
+    Calendar,
+    Flat,
+    Tree,
+    Folder,
+}
+
+/// Small line icons for the export dialog's cards (about 24 px).
+fn paint_card_icon(p: &Painter, icon: CardIcon, c: Pos2, col: Color32) {
+    let s = Stroke::new(1.6, col);
+    let r = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(c + vec2(x0, y0), c + vec2(x1, y1));
+    let cr = CornerRadius::same(2);
+    match icon {
+        CardIcon::Zip => {
+            p.rect_stroke(r(-8.0, -10.0, 8.0, 10.0), cr, s, StrokeKind::Middle);
+            // Zipper teeth down the middle, then the pull tab.
+            for i in 0..4 {
+                let y = -8.0 + i as f32 * 3.0;
+                let dx = if i % 2 == 0 { -1.5 } else { 1.5 };
+                p.line_segment([c + vec2(dx - 1.0, y), c + vec2(dx + 1.0, y)], s);
+            }
+            p.rect_stroke(r(-2.5, 3.0, 2.5, 7.5), CornerRadius::same(1), s, StrokeKind::Middle);
+        }
+        CardIcon::Files => {
+            p.rect_stroke(r(-5.0, -10.0, 9.0, 7.0), cr, s, StrokeKind::Middle);
+            p.line_segment([c + vec2(-9.0, -6.0), c + vec2(-9.0, 11.0)], s);
+            p.line_segment([c + vec2(-9.0, 11.0), c + vec2(5.0, 11.0)], s);
+            p.line_segment([c + vec2(-2.0, -4.0), c + vec2(6.0, -4.0)], s);
+            p.line_segment([c + vec2(-2.0, 0.0), c + vec2(6.0, 0.0)], s);
+        }
+        CardIcon::Calendar => {
+            p.rect_stroke(r(-9.0, -7.0, 9.0, 9.0), cr, s, StrokeKind::Middle);
+            p.line_segment([c + vec2(-9.0, -2.5), c + vec2(9.0, -2.5)], s);
+            p.line_segment([c + vec2(-4.5, -10.0), c + vec2(-4.5, -5.0)], s);
+            p.line_segment([c + vec2(4.5, -10.0), c + vec2(4.5, -5.0)], s);
+            for (x, y) in [(-4.5, 1.5), (0.0, 1.5), (4.5, 1.5), (-4.5, 5.5), (0.0, 5.5)] {
+                p.circle_filled(c + vec2(x, y), 1.1, col);
+            }
+        }
+        CardIcon::Flat => {
+            for i in 0..4 {
+                let y = -7.5 + i as f32 * 5.0;
+                p.rect_stroke(r(-9.0, y - 1.5, -6.0, y + 1.5), CornerRadius::same(1), s, StrokeKind::Middle);
+                p.line_segment([c + vec2(-3.0, y), c + vec2(9.0, y)], s);
+            }
+        }
+        CardIcon::Tree => {
+            p.rect_stroke(r(-9.0, -10.0, -3.0, -5.0), CornerRadius::same(1), s, StrokeKind::Middle);
+            p.line_segment([c + vec2(-6.0, -5.0), c + vec2(-6.0, 7.5)], s);
+            for y in [-0.5, 7.5] {
+                p.line_segment([c + vec2(-6.0, y), c + vec2(-1.0, y)], s);
+                p.rect_stroke(r(-1.0, y - 2.5, 9.0, y + 2.5), CornerRadius::same(1), s, StrokeKind::Middle);
+            }
+        }
+        CardIcon::Folder => {
+            p.add(Shape::line(
+                vec![
+                    c + vec2(-10.0, -7.0),
+                    c + vec2(-3.0, -7.0),
+                    c + vec2(-1.0, -4.5),
+                    c + vec2(10.0, -4.5),
+                    c + vec2(10.0, 8.0),
+                    c + vec2(-10.0, 8.0),
+                    c + vec2(-10.0, -7.0),
+                ],
+                s,
+            ));
+            p.line_segment([c + vec2(-10.0, -1.5), c + vec2(10.0, -1.5)], s);
+        }
+    }
+}
+
+/// A row of equal-width option cards (icon, title, description); the selected one has an
+/// accent border, a tint and a check. Returns the option clicked, if any.
+fn option_cards<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    pal: &Palette,
+    st: &Settings,
+    opts: &[(T, CardIcon, &str, &str)],
+    cur: T,
+) -> Option<T> {
+    let fs = st.font_size;
+    let gap = 10.0;
+    let n = opts.len() as f32;
+    let w = ((ui.available_width() - gap * (n - 1.0)) / n).floor();
+    let pad = 14.0;
+    // One height for the row: the tallest description decides.
+    let desc_h = opts
+        .iter()
+        .map(|(.., d)| ui.painter().layout(d.to_string(), FontId::proportional(fs * 0.86), pal.muted, w - 2.0 * pad).size().y)
+        .fold(0.0, f32::max);
+    let h = pad + 26.0 + 10.0 + fs * 1.3 + 4.0 + desc_h + pad;
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (v, icon, title, desc) in opts {
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let on = *v == cur;
+            let (fill, stroke) = if on {
+                (pal.accent_soft, Stroke::new(2.0, pal.accent))
+            } else if resp.hovered() {
+                (pal.raised, Stroke::new(1.0, pal.accent.gamma_multiply(0.6)))
+            } else {
+                (pal.control, Stroke::new(1.0, pal.border))
+            };
+            let p = ui.painter();
+            p.rect(rect, CornerRadius::same(st.r_ctrl()), fill, stroke, StrokeKind::Inside);
+            // Icon in a small rounded square.
+            let ib = Rect::from_min_size(rect.min + vec2(pad, pad), vec2(30.0, 30.0));
+            p.rect_filled(ib, CornerRadius::same(st.r_ctrl().saturating_sub(2)), if on { pal.accent.gamma_multiply(0.25) } else { pal.well });
+            paint_card_icon(p, *icon, ib.center(), if on { pal.accent_text } else { pal.muted });
+            // Check badge, top right.
+            let bc = pos2(rect.right() - pad - 9.0, rect.top() + pad + 9.0);
+            if on {
+                p.circle_filled(bc, 10.0, pal.accent);
+                paint_check(p, bc, Color32::WHITE);
+            } else {
+                p.circle_stroke(bc, 9.0, Stroke::new(1.5, pal.border));
+            }
+            let ty = ib.bottom() + 10.0;
+            p.text(pos2(rect.left() + pad, ty), Align2::LEFT_TOP, *title, bold(fs * 1.02), pal.fg);
+            let g = p.layout(desc.to_string(), FontId::proportional(fs * 0.86), pal.muted, w - 2.0 * pad);
+            p.galley(pos2(rect.left() + pad, ty + fs * 1.3 + 4.0), g, pal.muted);
+            if resp.clicked() && !on {
+                picked = Some(*v);
+            }
+        }
+    });
+    picked
+}
+
 fn thousands(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -2016,7 +2151,7 @@ impl MackupApp {
                         }
                         if action_button(ui, &pal, &st, "Export Selected", false, n > 0).clicked() {
                             let sel = self.selected_items();
-                            self.open_export(&format!("Export {} selected items", thousands(sel.len())), sel, false);
+                            self.open_export(&format!("Export {} selected {}", thousands(sel.len()), if sel.len() == 1 { "item" } else { "items" }), sel, false);
                         }
                     });
                 }
@@ -2027,7 +2162,7 @@ impl MackupApp {
                     ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
                         if action_button(ui, &pal, &st, "Export Selected", true, n > 0).clicked() {
                             let sel: Vec<Item> = self.file_sel.values().cloned().collect();
-                            self.open_export(&format!("Export {} selected files/folders", sel.len()), sel, true);
+                            self.open_export(&format!("Export {} selected {}", sel.len(), if sel.len() == 1 { "file or folder" } else { "files and folders" }), sel, true);
                         }
                     });
                 }
@@ -2133,66 +2268,76 @@ impl MackupApp {
         let modal = egui::Modal::new(Id::unique("mackup-export-dialog"))
             .frame(modal_card(&pal, st.r_panel()))
             .show(ctx, |ui| {
-                ui.set_width(480.0);
+                ui.set_width(600.0);
                 ui.label(RichText::new(&d.title).font(bold(st.font_size * 1.4)));
                 let bytes: u64 = d.sources.iter().map(|i| i.size).sum();
                 if !d.from_files {
                     ui.label(RichText::new(format!("{} total", human_size(bytes))).color(pal.muted));
                 }
-                ui.add_space(10.0);
+                ui.add_space(12.0);
 
-                let group = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
-                    Frame::new()
-                        .fill(pal.well)
-                        .corner_radius(CornerRadius::same(st.r_ctrl()))
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            add(ui);
-                        });
-                };
                 section_label(ui, &pal, &st, "Format");
-                group(ui, &mut |ui| {
-                    ui.radio_value(&mut d.format, Format::Zip, "ZIP archive (single file, stored without recompression)");
-                    ui.radio_value(&mut d.format, Format::Originals, "Original files (HEIC / JPG / PNG / MOV, exactly as on the device)");
-                    if d.format == Format::Originals {
-                        ui.label(
-                            RichText::new("Files already in the destination are skipped, so running it again only copies new items.")
-                                .color(pal.muted)
-                                .size(st.font_size * 0.88),
-                        );
-                    }
-                });
-                ui.add_space(6.0);
+                let formats = [
+                    (Format::Zip, CardIcon::Zip, "ZIP archive", "One file, stored without recompression. Easy to move or upload."),
+                    (Format::Originals, CardIcon::Files, "Original files", "HEIC, JPG, PNG and MOV exactly as on the device. Re-runs copy only new items."),
+                ];
+                if let Some(v) = option_cards(ui, &pal, &st, &formats, d.format) {
+                    d.format = v;
+                }
+                ui.add_space(12.0);
+
                 section_label(ui, &pal, &st, "Folder structure");
-                group(ui, &mut |ui| {
-                    ui.radio_value(&mut d.layout, Layout::Dated, "By date: Year / Year-Month / Year-Month-Day");
-                    ui.radio_value(&mut d.layout, Layout::Flat, "Flat: everything in one folder");
-                    if d.from_files {
-                        ui.radio_value(&mut d.layout, Layout::KeepFolders, "Keep the device's folder structure");
-                    }
-                });
-                ui.add_space(6.0);
+                let mut layouts = vec![
+                    (Layout::Dated, CardIcon::Calendar, "By date", "Year / Year-Month / Year-Month-Day"),
+                    (Layout::Flat, CardIcon::Flat, "Flat", "Everything in one folder"),
+                ];
+                if d.from_files {
+                    layouts.push((Layout::KeepFolders, CardIcon::Tree, "As on device", "Keep the device's folder structure"));
+                }
+                if let Some(v) = option_cards(ui, &pal, &st, &layouts, d.layout) {
+                    d.layout = v;
+                }
+                ui.add_space(12.0);
+
                 section_label(ui, &pal, &st, "Destination");
-                ui.horizontal(|ui| {
-                    if ui.add(soft_button(&pal, &st, "Browse…")).clicked() {
-                        let mut dlg = rfd::FileDialog::new().set_title("Choose where to save the backup");
-                        if let Some(p) = &d.dest {
-                            dlg = dlg.set_directory(p);
-                        }
-                        if let Some(p) = dlg.pick_folder() {
-                            d.dest = Some(p);
-                        }
-                    }
-                    let text = d.dest.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "No folder chosen".into());
-                    ui.add(egui::Label::new(RichText::new(text).color(pal.muted)).truncate());
-                });
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
+                let chosen = d.dest.is_some();
+                Frame::new()
+                    .fill(pal.control)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(st.r_ctrl()))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                            paint_card_icon(ui.painter(), CardIcon::Folder, r.center(), if chosen { pal.accent_text } else { pal.muted });
+                            ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
+                                if action_button(ui, &pal, &st, if chosen { "Change…" } else { "Browse…" }, false, true).clicked() {
+                                    let mut dlg = rfd::FileDialog::new().set_title("Choose where to save the backup");
+                                    if let Some(p) = &d.dest {
+                                        dlg = dlg.set_directory(p);
+                                    }
+                                    if let Some(p) = dlg.pick_folder() {
+                                        d.dest = Some(p);
+                                    }
+                                }
+                                ui.with_layout(ELayout::left_to_right(Align::Center), |ui| {
+                                    let (text, col) = match &d.dest {
+                                        Some(p) => (p.display().to_string(), pal.fg),
+                                        None => ("No folder chosen".to_string(), pal.muted),
+                                    };
+                                    ui.add(egui::Label::new(RichText::new(text).color(col)).truncate());
+                                });
+                            });
+                        });
+                    });
+                ui.add_space(20.0);
+
+                ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
                     if action_button(ui, &pal, &st, "Start export", true, d.dest.is_some() && !d.sources.is_empty()).clicked() {
                         start = true;
                     }
-                    if ui.add(soft_button(&pal, &st, "Cancel").min_size(vec2(0.0, 40.0))).clicked() {
+                    if action_button(ui, &pal, &st, "Cancel", false, true).clicked() {
                         close = true;
                     }
                 });
