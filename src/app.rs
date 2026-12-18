@@ -1252,7 +1252,7 @@ impl MackupApp {
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(10.0);
 
         if self.session.as_ref().is_some_and(|s| s.transfer_stuck.load(Ordering::Relaxed)) {
             Frame::new()
@@ -1295,6 +1295,59 @@ impl MackupApp {
         self.photo_grid(ui);
     }
 
+    /// One group header: title, count and size, and a Select/Deselect group button at the
+    /// right. `stuck` when pinned over the tiles: it gets an opaque background and a divider.
+    /// Returns true when the button was clicked.
+    fn group_header(&self, ui: &mut Ui, pal: &Palette, st: &Settings, rect: Rect, gi: usize, stuck: bool) -> bool {
+        let fs = st.font_size;
+        let (label, range) = &self.view.groups[gi];
+        let bytes: u64 = self.view.order[range.clone()].iter().map(|&i| self.items[i].size).sum();
+        let all_sel = self.view.order[range.clone()].iter().all(|&i| self.selected.contains(&self.items[i].id));
+        // Swallow clicks on the header itself, so they don't reach tiles scrolled underneath.
+        ui.interact(rect, Id::unique(("group-header", gi, stuck)), Sense::click());
+        let p = ui.painter();
+        // Background spans the full scroll width, so tiles never peek out beside it.
+        let bg = rect.with_max_x(ui.clip_rect().right());
+        p.rect_filled(bg.with_min_x(rect.left() - 1.0), CornerRadius::ZERO, pal.panel);
+        if stuck {
+            p.hline(bg.x_range(), bg.bottom() - 0.5, Stroke::new(1.0, pal.border));
+        }
+        let cy = rect.center().y - 3.0;
+        let g = p.layout_no_wrap(label.clone(), bold(fs * 1.3), pal.fg);
+        let tw = g.size().x;
+        p.galley(pos2(rect.left(), cy - g.size().y / 2.0), g, pal.fg);
+        p.text(
+            pos2(rect.left() + tw + 12.0, cy),
+            Align2::LEFT_CENTER,
+            format!("{} items · {}", thousands(range.len()), human_size(bytes)),
+            FontId::proportional(fs * 0.88),
+            pal.muted,
+        );
+
+        // A compact button with hover and press states.
+        let text = if all_sel { "Deselect group" } else { "Select group" };
+        let g = p.layout_no_wrap(text.to_string(), bold(fs * 0.9), pal.fg);
+        let size = vec2(g.size().x + 28.0, 30.0);
+        let btn = Rect::from_min_size(pos2(rect.right() - size.x, cy - size.y / 2.0), size);
+        let resp = ui.interact(btn, Id::unique(("group-select", gi, stuck)), Sense::click());
+        let (hovered, pressed) = (resp.hovered(), resp.is_pointer_button_down_on());
+        let fill = if pressed {
+            pal.hover
+        } else if hovered {
+            pal.raised
+        } else if all_sel {
+            pal.accent_soft
+        } else {
+            pal.control
+        };
+        let border = if hovered || all_sel { pal.accent.gamma_multiply(0.7) } else { pal.border };
+        let p = ui.painter();
+        p.rect(btn, CornerRadius::same(st.r_ctrl()), fill, Stroke::new(1.0, border), StrokeKind::Inside);
+        let col = if all_sel { pal.accent_text } else { pal.fg };
+        p.galley_with_override_text_color(btn.center() - g.size() / 2.0, g, col);
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    }
+
     fn photo_grid(&mut self, ui: &mut Ui) {
         let (pal, st) = (self.pal, self.settings.clone());
         let detailed = st.detailed;
@@ -1302,16 +1355,20 @@ impl MackupApp {
         let pad: f32 = if detailed { 6.0 } else { 4.0 };
         let fs = st.font_size;
         let label_h = if detailed { fs * 0.9 + fs * 0.8 + 16.0 } else { pad };
-        let header_h = fs * 1.3 + 30.0;
+        let header_h = fs * 1.3 + 26.0;
         let right_pad = 12.0;
         let width = ui.available_width() - right_pad;
         // Fit as many columns of the preferred size as possible, then stretch to fill.
         let cols = ((width + gap) / (st.tile + gap)).floor().max(1.0) as usize;
-        let tile = ((width - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        // Not rounded: the last column then ends exactly at the right margin, in line with
+        // the title row's buttons.
+        let tile = (width - gap * (cols as f32 - 1.0)) / cols as f32;
         let thumb = tile - 2.0 * pad;
         let card_h = pad + thumb + label_h;
         let cell_w = tile + gap;
         let cell_h = card_h + gap;
+        // Right edge of the last tile column: headers line up with it.
+        let grid_w = cols as f32 * tile + (cols as f32 - 1.0) * gap;
 
         // Layout rows: (y, height, Header(group) | Tiles(start..end in order)).
         enum Row {
@@ -1320,9 +1377,11 @@ impl MackupApp {
         }
         let show_headers = self.group_by != GroupBy::None;
         let mut rows: Vec<(f32, f32, Row)> = Vec::new();
-        let mut y = 4.0;
+        let mut header_y: Vec<f32> = Vec::new();
+        let mut y = 0.0;
         for (gi, (_, range)) in self.view.groups.iter().enumerate() {
             if show_headers {
+                header_y.push(y);
                 rows.push((y, header_h, Row::Header(gi)));
                 y += header_h;
             }
@@ -1345,31 +1404,20 @@ impl MackupApp {
             ui.set_height(total_h);
             ui.set_width(width);
             let origin = ui.max_rect().min;
+            // The group at the top of the view keeps its header pinned there, until the next
+            // group's header pushes it up.
+            let sticky = show_headers.then(|| header_y.partition_point(|&hy| hy <= vp.min.y).saturating_sub(1));
             let first = rows.partition_point(|(ry, rh, _)| ry + rh < vp.min.y);
             for (ry, rh, row) in &rows[first..] {
                 if *ry > vp.max.y {
                     break;
                 }
                 match row {
+                    // The current group's header is drawn pinned, after the tiles.
+                    Row::Header(gi) if Some(*gi) == sticky => {}
                     Row::Header(gi) => {
-                        let (label, range) = &self.view.groups[*gi];
-                        let rect = Rect::from_min_size(origin + vec2(0.0, *ry), vec2(width, *rh));
-                        let bytes: u64 = self.view.order[range.clone()].iter().map(|&i| self.items[i].size).sum();
-                        let p = ui.painter();
-                        let g = p.layout_no_wrap(label.clone(), bold(fs * 1.3), pal.fg);
-                        let tw = g.size().x;
-                        p.galley(pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, pal.fg);
-                        p.text(
-                            pos2(rect.left() + tw + 12.0, rect.center().y),
-                            Align2::LEFT_CENTER,
-                            format!("{} items · {}", thousands(range.len()), human_size(bytes)),
-                            FontId::proportional(fs * 0.88),
-                            pal.muted,
-                        );
-                        let all_sel = self.view.order[range.clone()].iter().all(|&i| self.selected.contains(&self.items[i].id));
-                        let btn = Rect::from_min_size(rect.right_center() + vec2(-130.0, -17.0), vec2(130.0, 34.0));
-                        let b = soft_button(&pal, &st, if all_sel { "Deselect group" } else { "Select group" }).min_size(vec2(130.0, 34.0));
-                        if ui.put(btn, b).clicked() {
+                        let rect = Rect::from_min_size(origin + vec2(0.0, *ry), vec2(grid_w, *rh));
+                        if self.group_header(ui, &pal, &st, rect, *gi, false) {
                             group_toggle = Some(*gi);
                         }
                     }
@@ -1462,6 +1510,15 @@ impl MackupApp {
                             }
                         }
                     }
+                }
+            }
+            if let Some(gi) = sticky {
+                let next = header_y.get(gi + 1).copied().unwrap_or(f32::INFINITY);
+                let y = vp.min.y.max(header_y[gi]).min(next - header_h);
+                let rect = Rect::from_min_size(origin + vec2(0.0, y), vec2(grid_w, header_h));
+                let stuck = vp.min.y > header_y[gi] + 0.5;
+                if self.group_header(ui, &pal, &st, rect, gi, stuck) {
+                    group_toggle = Some(gi);
                 }
             }
         });
