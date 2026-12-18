@@ -142,3 +142,9 @@ Everything they do on the phone is read only; exports go to the given folder.
 | `src/app.rs` | egui UI: docked panels, photo grid, Files browser, export and settings dialogs. |
 | `src/settings.rs` | Settings (load/save), the palette derived from theme + shade + accent, and font loading. |
 | `src/probe.rs` | `--probe` self-test. |
+
+## License
+
+[PolyForm Noncommercial 1.0.0](LICENSE.md): free to use, modify and share for any
+noncommercial purpose (personal use, research, hobby projects, nonprofits, education).
+Commercial use requires separate permission from the author.
