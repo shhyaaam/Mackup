@@ -58,6 +58,20 @@ Read-only guarantees:
 | Errors | Anything that failed is listed in `Mackup errors <time>.txt` in the destination folder. |
 | Timestamps | Exported files keep the photo's capture date as their modified time. ZIP entries carry it too. |
 
+## Install
+
+No installer is needed: Mackup is a single portable `mackup.exe` (about 12 MB) with no DLLs
+or runtimes to install.
+
+1. Download `mackup.exe` from the [Releases](https://github.com/shhyaaam/Mackup/releases) page
+   (or build it, see below).
+2. Put it anywhere, e.g. `C:\Program Files\Mackup\` or your Desktop, and run it.
+   Pin it to Start or the taskbar if you like.
+
+Settings are kept in `%APPDATA%\Mackup\settings.ini`. To uninstall, delete the exe and that
+folder. Windows SmartScreen may warn on first run because the exe isn't code-signed:
+choose *More info › Run anyway*.
+
 ## Requirements
 
 - Windows 10/11.

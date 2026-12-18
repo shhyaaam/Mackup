@@ -6,3 +6,6 @@ rustc-wrapper = "sccache"
 [target.x86_64-pc-windows-msvc]
 # rust-lld (shipped with rustup) links several times faster than MSVC link.exe.
 linker = "rust-lld"
+# Link the C runtime statically so the exe runs on PCs without the Visual C++
+# Redistributable: one portable file, no installer needed.
+rustflags = ["-C", "target-feature=+crt-static"]
