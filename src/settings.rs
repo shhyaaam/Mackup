@@ -111,8 +111,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            radius: 20.0,
-            gap: 16.0,
+            radius: 10.0,
+            gap: 8.0,
             accent: ACCENT_PRESETS[0],
             theme: ThemeMode::Dark,
             dark_level: 1,
