@@ -37,7 +37,7 @@ impl Protocol {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeviceInfo {
     /// AFC: the UDID. WPD: the device path.
     pub id: String,
@@ -50,6 +50,16 @@ pub struct DeviceInfo {
 }
 
 impl DeviceInfo {
+    /// Every id this device is known by: its own and its WPD twin's.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.id.as_str()).chain(self.fallback.as_deref().map(|f| f.id.as_str()))
+    }
+
+    /// Whether `other` is the same physical device (possibly over the other protocol).
+    pub fn same_as(&self, other: &DeviceInfo) -> bool {
+        self.ids().any(|a| other.ids().any(|b| a == b))
+    }
+
     /// The id of the top folder shown in the Files tab.
     pub fn root_id(&self) -> &'static str {
         match self.proto {

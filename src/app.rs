@@ -9,7 +9,7 @@ use std::f32::consts::TAU;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eframe::egui::{
     self, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Id, Layout as ELayout, Margin,
@@ -24,10 +24,9 @@ use crate::model::{DateKey, GroupBy, Item, Kind, human_size};
 use crate::settings::{
     self, ACCENT_PRESETS, DARK_LEVELS, LIGHT_LEVELS, Palette, Settings, ThemeMode, bold, bold_family,
 };
-use crate::workers::{BrowseMsg, ScanMsg, Session};
-use crate::source::{self, DeviceInfo, Protocol};
+use crate::workers::{BrowseMsg, DeviceWatcher, ScanMsg, Session};
+use crate::source::{DeviceInfo, Protocol};
 use crate::viewer::{ViewMsg, ViewReq};
-use crate::wpd;
 
 const SIDEBAR_W: f32 = 300.0;
 
@@ -678,6 +677,24 @@ fn option_cards<T: Copy + PartialEq>(
     picked
 }
 
+/// The footer's "Clear selection": a small soft button with an ✕, shown next to the count.
+fn clear_button(ui: &mut Ui, pal: &Palette, st: &Settings) -> bool {
+    ui.add_space(6.0);
+    let fs = st.font_size * 0.92;
+    let g = ui.painter().layout_no_wrap("Clear selection".into(), FontId::proportional(fs), pal.fg);
+    let (rect, resp) = ui.allocate_exact_size(vec2(12.0 + 10.0 + 8.0 + g.size().x + 12.0, 30.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let (fill, col) = if resp.hovered() { (pal.raised, pal.fg) } else { (pal.control, pal.muted) };
+    let p = ui.painter();
+    p.rect(rect, CornerRadius::same(st.r_ctrl()), fill, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+    let c = pos2(rect.left() + 17.0, rect.center().y);
+    let s = Stroke::new(1.5, col);
+    p.line_segment([c + vec2(-4.0, -4.0), c + vec2(4.0, 4.0)], s);
+    p.line_segment([c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)], s);
+    p.galley_with_override_text_color(pos2(rect.left() + 30.0, rect.center().y - g.size().y / 2.0), g, col);
+    resp.clicked()
+}
+
 fn thousands(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -777,7 +794,17 @@ struct ExportDialog {
 pub struct MackupApp {
     devices: Vec<DeviceInfo>,
     device_error: Option<String>,
-    last_device_poll: Instant,
+    watcher: DeviceWatcher,
+    /// When the app started: a phone that shows up in the first few seconds is connected
+    /// without asking (it was plugged in before Mackup opened).
+    started: std::time::Instant,
+    first_list: bool,
+    /// "Check again" was pressed: connect to the first device the next list has.
+    connect_next: bool,
+    /// A phone that was just plugged in, waiting for "Use this iPhone" or "Not now".
+    prompt: Option<DeviceInfo>,
+    /// Phones the user said "Not now" to; asked again once they're unplugged and back.
+    declined: Vec<DeviceInfo>,
     session: Option<Session>,
     tab: Tab,
 
@@ -824,16 +851,6 @@ fn root_item(id: &str) -> Item {
     Item { id: id.into(), parent: String::new(), name: "Device".into(), size: 0, date: None, kind: Kind::Folder }
 }
 
-fn poll_devices() -> Result<Vec<DeviceInfo>, String> {
-    // Run on a fresh MTA thread: the UI thread is an OLE STA owned by the windowing layer.
-    std::thread::spawn(|| {
-        wpd::com_init();
-        source::list_devices()
-    })
-    .join()
-    .unwrap_or_else(|_| Err("device enumeration crashed".into()))
-}
-
 impl MackupApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::viewer::clear_temp();
@@ -842,10 +859,15 @@ impl MackupApp {
         settings::apply_fonts(&cc.egui_ctx, &settings.font);
         apply_style(&cc.egui_ctx, &pal, &settings);
         cc.egui_ctx.set_zoom_factor(settings.ui_scale);
-        let mut app = MackupApp {
+        let app = MackupApp {
             devices: Vec::new(),
             device_error: None,
-            last_device_poll: Instant::now(),
+            watcher: DeviceWatcher::start(cc.egui_ctx.clone()),
+            started: std::time::Instant::now(),
+            first_list: true,
+            connect_next: false,
+            prompt: None,
+            declined: Vec::new(),
             session: None,
             tab: Tab::Photos,
             settings,
@@ -884,28 +906,147 @@ impl MackupApp {
             job: None,
             last_dest: None,
         };
-        app.refresh_devices(&cc.egui_ctx);
+        // The first device list connects automatically (see `on_devices`).
         app
     }
 
-    fn refresh_devices(&mut self, ctx: &egui::Context) {
-        self.last_device_poll = Instant::now();
-        match poll_devices() {
-            Ok(d) => {
-                self.devices = d;
+    /// A new device list from the watcher: notice phones being unplugged or plugged in.
+    fn on_devices(&mut self, list: Result<Vec<DeviceInfo>, String>, ctx: &egui::Context) {
+        let list = match list {
+            Ok(l) => {
                 self.device_error = None;
+                l
             }
-            Err(e) => self.device_error = Some(e),
+            Err(e) => {
+                // Enumeration hiccup: keep what's on screen.
+                self.device_error = Some(e);
+                return;
+            }
+        };
+        let old = std::mem::replace(&mut self.devices, list);
+        let present = |d: &DeviceInfo, l: &[DeviceInfo]| l.iter().any(|x| x.same_as(d));
+
+        // Unplugged: forget it everywhere.
+        if let Some(s) = &self.session {
+            if !present(&s.device, &self.devices) {
+                self.disconnect();
+            }
         }
-        let still_there = self
-            .session
-            .as_ref()
-            .is_some_and(|s| self.devices.iter().any(|d| d.id == s.device.id));
-        if !still_there {
-            self.session = None;
-            if let Some(d) = self.devices.first().cloned() {
+        self.declined.retain(|d| present(d, &self.devices));
+        if let Some(p) = &self.prompt {
+            // Gone, or still there but now readable over AFC: drop or upgrade the question.
+            self.prompt = self.devices.iter().find(|d| d.same_as(p)).cloned();
+        }
+
+        // Startup lasts until the first list with a device in it, or a few seconds.
+        if self.first_list && !self.devices.is_empty() {
+            self.first_list = false;
+            if self.session.is_none() {
+                self.connect_next = true;
+            }
+        }
+        if self.first_list {
+            return;
+        }
+        if std::mem::take(&mut self.connect_next) {
+            if self.session.is_none() {
+                self.prompt = None;
+                if let Some(d) = self.devices.first().cloned() {
+                    self.connect(d, ctx);
+                }
+            }
+            return;
+        }
+
+        // Plugged in: ask whether to use it.
+        let fresh = self.devices.iter().find(|d| {
+            !present(d, &old)
+                && !self.session.as_ref().is_some_and(|s| s.device.same_as(d))
+                && !present(d, &self.declined)
+        });
+        if let (None, Some(d)) = (&self.prompt, fresh) {
+            self.prompt = Some(d.clone());
+        }
+    }
+
+    /// The phone went away: clear everything that came from it.
+    fn disconnect(&mut self) {
+        self.session = None;
+        self.viewer = None;
+        self.view_cache.clear();
+        self.dialog = None;
+        self.items.clear();
+        self.unreadable.clear();
+        self.thumbs.clear();
+        self.selected.clear();
+        self.file_sel.clear();
+        self.anchor = None;
+        self.scan = ScanState::Idle;
+        self.date_filter = DateFilter::All;
+        self.expanded_years.clear();
+        self.expanded_months.clear();
+        self.path = vec![root_item("DEVICE")];
+        self.listing = None;
+        self.dirty = true;
+    }
+
+    /// "iPhone connected": use it, or not now.
+    fn device_prompt(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.prompt.clone() else { return };
+        let (pal, st) = (self.pal, self.settings.clone());
+        let mut answer: Option<bool> = None;
+        let modal = egui::Modal::new(Id::unique("mackup-device-prompt"))
+            .frame(modal_card(&pal, st.r_panel()))
+            .show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(r, CornerRadius::same(st.r_ctrl()), pal.accent_soft);
+                    paint_icon(p, Icon::Phone, r.center(), pal.accent_text);
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        let what = if d.name.to_lowercase().contains("ipad") { "iPad" } else { "iPhone" };
+                        ui.label(RichText::new(format!("{what} connected")).font(bold(st.font_size * 1.3)));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&d.name).color(pal.fg));
+                            protocol_badge(ui, &pal, &st, &d);
+                        });
+                    });
+                });
+                ui.add_space(10.0);
+                let text = match &self.session {
+                    Some(s) => format!("Switch from {} to this device?", s.device.name),
+                    None => "Show its photos and videos?".to_string(),
+                };
+                ui.label(RichText::new(text).color(pal.muted));
+                if self.job.is_some() {
+                    ui.label(RichText::new("The export that's running carries on.").color(pal.muted).size(st.font_size * 0.9));
+                }
+                ui.add_space(18.0);
+                ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
+                    let label = if self.session.is_some() { "Switch" } else { "Use this device" };
+                    if action_button(ui, &pal, &st, label, true, true).clicked() {
+                        answer = Some(true);
+                    }
+                    if action_button(ui, &pal, &st, "Not now", false, true).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => {
+                self.prompt = None;
                 self.connect(d, ctx);
             }
+            Some(false) => {
+                self.prompt = None;
+                self.declined.push(d);
+            }
+            None => {}
         }
     }
 
@@ -936,6 +1077,17 @@ impl MackupApp {
 
     /// Drain all worker channels.
     fn pump(&mut self, ctx: &egui::Context) {
+        // No phone during startup: anything plugged in later is asked about.
+        if self.first_list && self.started.elapsed() > Duration::from_secs(8) {
+            self.first_list = false;
+        }
+        if self.first_list {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        let lists: Vec<_> = self.watcher.rx.try_iter().collect();
+        for l in lists {
+            self.on_devices(l, ctx);
+        }
         // AFC failed after connecting: switch to the same phone over WPD.
         let fallback = self.session.as_ref().and_then(|s| {
             let failed = s.device.proto == Protocol::Afc && matches!(self.scan, ScanState::Error(_));
@@ -1115,8 +1267,11 @@ impl MackupApp {
                 protocol_badge(ui, &pal, &st, &s.device);
             }
             if icon_button(ui, &pal, &st, Icon::Refresh, "Reconnect and rescan").clicked() {
-                self.session = None;
-                self.refresh_devices(ui.ctx());
+                match self.session.as_ref().map(|s| s.device.clone()) {
+                    Some(d) => self.connect(d, ui.ctx()),
+                    None => self.connect_next = true,
+                }
+                self.watcher.refresh();
             }
             // Divider.
             let (r, _) = ui.allocate_exact_size(vec2(9.0, 20.0), Sense::hover());
@@ -1264,7 +1419,7 @@ impl MackupApp {
         section_label(ui, pal, st, "Dates");
 
         // Reserve room for the pinned sections below the date list.
-        let bottom_h = 64.0 + st.font_size * 2.0 + 110.0;
+        let bottom_h = 64.0 + st.font_size * 2.0 + 20.0;
         let total: usize = self.tree.years.values().flat_map(|m| m.values()).flat_map(|d| d.values()).sum::<usize>()
             + self.tree.undated;
         let (row, _) = list_row(
@@ -1376,17 +1531,8 @@ impl MackupApp {
             }
         });
 
-        // Pinned to the bottom: selection and tile size.
+        // Pinned to the bottom: tile size.
         ui.add_space((ui.available_height() - bottom_h + 16.0).max(0.0));
-        section_label(ui, pal, st, "Selection");
-        let w = ui.available_width();
-        if ui
-            .add_enabled(!self.selected.is_empty(), soft_button(pal, st, "Clear selection").min_size(vec2(w, 38.0)))
-            .clicked()
-        {
-            self.selected.clear();
-        }
-        ui.add_space(4.0);
         let sep_y = ui.cursor().top();
         ui.painter().hline(ui.max_rect().x_range(), sep_y, Stroke::new(1.0, pal.border));
         ui.add_space(8.0);
@@ -1438,16 +1584,6 @@ impl MackupApp {
         if let Some(i) = nav {
             self.path.truncate(i + 1);
             self.request_listing();
-        }
-        ui.add_space((ui.available_height() - 90.0).max(0.0));
-        section_label(ui, pal, st, "Selection");
-        ui.label(RichText::new(format!("{} files/folders selected", self.file_sel.len())).color(pal.muted));
-        let w = ui.available_width();
-        if ui
-            .add_enabled(!self.file_sel.is_empty(), soft_button(pal, st, "Clear selection").min_size(vec2(w, 38.0)))
-            .clicked()
-        {
-            self.file_sel.clear();
         }
     }
 
@@ -2143,6 +2279,10 @@ impl MackupApp {
                     let col = if n > 0 { pal.accent_text } else { pal.fg };
                     ui.label(RichText::new(format!("{} selected", thousands(n))).family(bold_family()).color(col));
                     ui.label(RichText::new(human_size(sel_bytes)).color(pal.muted));
+                    if n > 0 && clear_button(ui, &pal, &st) {
+                        self.selected.clear();
+                        self.anchor = None;
+                    }
                     ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
                         let can = self.session.is_some() && !self.items.is_empty();
                         if action_button(ui, &pal, &st, "Backup All", true, can).clicked() {
@@ -2159,6 +2299,9 @@ impl MackupApp {
                     let n = self.file_sel.len();
                     let col = if n > 0 { pal.accent_text } else { pal.fg };
                     ui.label(RichText::new(format!("{n} selected")).family(bold_family()).color(col));
+                    if n > 0 && clear_button(ui, &pal, &st) {
+                        self.file_sel.clear();
+                    }
                     ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
                         if action_button(ui, &pal, &st, "Export Selected", true, n > 0).clicked() {
                             let sel: Vec<Item> = self.file_sel.values().cloned().collect();
@@ -2578,7 +2721,8 @@ impl MackupApp {
             }
             ui.add_space(12.0);
             if ui.add(accent_button(&pal, &st, "Check again")).clicked() {
-                self.refresh_devices(ui.ctx());
+                self.connect_next = true;
+                self.watcher.refresh();
             }
         });
     }
@@ -2589,12 +2733,6 @@ impl eframe::App for MackupApp {
         let ctx = ui.ctx().clone();
         self.frame_no += 1;
         self.pump(&ctx);
-        if self.session.is_none() && self.last_device_poll.elapsed() > Duration::from_secs(3) {
-            self.refresh_devices(&ctx);
-        }
-        if self.session.is_none() {
-            ctx.request_repaint_after(Duration::from_secs(3));
-        }
         self.rebuild_view();
 
         let pal = self.pal;
@@ -2660,6 +2798,7 @@ impl eframe::App for MackupApp {
         self.export_dialog(&ctx);
         self.settings_dialog(&ctx);
         self.viewer_ui(&ctx);
+        self.device_prompt(&ctx);
     }
 }
 

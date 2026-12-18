@@ -434,3 +434,49 @@ fn browse_thread(dev: &DeviceInfo, rx: &Receiver<String>, tx: &Sender<BrowseMsg>
         ctx.request_repaint();
     }
 }
+
+/// Watches for iPhones being plugged in or unplugged: lists devices about once a second on
+/// its own thread and sends the list whenever it changes (and always the first time).
+pub struct DeviceWatcher {
+    pub rx: Receiver<Result<Vec<DeviceInfo>, String>>,
+    /// Ask for a fresh list now.
+    kick: Sender<()>,
+}
+
+impl DeviceWatcher {
+    pub fn start(ctx: egui::Context) -> DeviceWatcher {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (kick, kick_rx) = crossbeam_channel::unbounded::<()>();
+        std::thread::Builder::new()
+            .name("device-watcher".into())
+            .spawn(move || {
+                crate::wpd::com_init();
+                let mut last: Option<Result<Vec<DeviceInfo>, String>> = None;
+                loop {
+                    let now = crate::source::list_devices();
+                    if last.as_ref() != Some(&now) {
+                        if tx.send(now.clone()).is_err() {
+                            return;
+                        }
+                        ctx.request_repaint();
+                        last = Some(now);
+                    }
+                    match kick_rx.recv_timeout(std::time::Duration::from_millis(1000)) {
+                        // A kick always sends, so "Check again" visibly does something.
+                        Ok(()) => {
+                            while kick_rx.try_recv().is_ok() {}
+                            last = None;
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            })
+            .expect("spawn device watcher");
+        DeviceWatcher { rx, kick }
+    }
+
+    pub fn refresh(&self) {
+        let _ = self.kick.send(());
+    }
+}

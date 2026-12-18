@@ -68,10 +68,20 @@ pub fn list_devices() -> std::result::Result<(Vec<AfcDevice>, Vec<String>), Stri
         let devices = mux.get_devices().await.map_err(|e| format!("Apple Mobile Device Service: {e}"))?;
         let mut ok = Vec::new();
         let mut problems = Vec::new();
+        // Names of phones already read, so the device watcher's frequent polls stay cheap.
+        static NAMES: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
         for d in devices.into_iter().filter(|d| d.connection_type == Connection::Usb) {
+            let cached = NAMES.lock().unwrap().iter().find(|(u, _)| *u == d.udid).map(|(_, n)| n.clone());
+            if let Some(name) = cached {
+                ok.push(AfcDevice { udid: d.udid, name });
+                continue;
+            }
             let provider = d.to_provider(addr.clone(), LABEL);
             match timeout(PROBE_TIMEOUT, device_name(&provider)).await {
-                Ok(Ok(name)) => ok.push(AfcDevice { udid: d.udid, name }),
+                Ok(Ok(name)) => {
+                    NAMES.lock().unwrap().push((d.udid.clone(), name.clone()));
+                    ok.push(AfcDevice { udid: d.udid, name })
+                }
                 Ok(Err(e)) => problems.push(explain(&e.to_string())),
                 Err(_) => problems.push("the iPhone didn't answer (unlock it)".into()),
             }
