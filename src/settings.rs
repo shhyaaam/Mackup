@@ -241,6 +241,8 @@ pub struct Palette {
     pub accent_text: Color32,
     /// A translucent accent for pills and selected cards.
     pub accent_soft: Color32,
+    /// Cautionary text, such as the WPD fallback indicator.
+    pub warn: Color32,
     pub danger: Color32,
 }
 
@@ -283,6 +285,7 @@ impl Palette {
                     accent: a,
                     accent_text: mix(a, Color32::WHITE, 0.45),
                     accent_soft: soft,
+                    warn: Color32::from_rgb(0xE8, 0xA3, 0x3D),
                     danger: Color32::from_rgb(0xE0, 0x5A, 0x5A),
                 }
             }
@@ -306,6 +309,7 @@ impl Palette {
                     accent: a,
                     accent_text: mix(a, Color32::BLACK, 0.2),
                     accent_soft: soft,
+                    warn: Color32::from_rgb(0x9A, 0x5B, 0x00),
                     danger: Color32::from_rgb(0xB0, 0x30, 0x30),
                 }
             }

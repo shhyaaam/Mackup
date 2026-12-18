@@ -1,25 +1,32 @@
 // Hide the console window in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod afc;
 mod app;
 mod export;
 mod model;
 mod probe;
 mod settings;
+mod source;
 mod workers;
 mod wpd;
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--bench-read") {
-        if let Err(e) = probe::bench_read() {
+        if let Err(e) = probe::bench_read(&args[2..]) {
             eprintln!("bench failed: {e:#}");
         }
         return Ok(());
     }
     if args.get(1).map(String::as_str) == Some("--probe") {
-        let out = args.get(2).map(Into::into).unwrap_or_else(|| std::env::temp_dir().join("mackup-probe"));
-        if let Err(e) = probe::run(out) {
+        let rest = &args[2..];
+        let out = rest
+            .iter()
+            .find(|a| !a.starts_with("--"))
+            .map(Into::into)
+            .unwrap_or_else(|| std::env::temp_dir().join("mackup-probe"));
+        if let Err(e) = probe::run(out, rest) {
             eprintln!("probe failed: {e:#}");
             std::process::exit(1);
         }

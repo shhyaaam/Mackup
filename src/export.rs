@@ -24,14 +24,14 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{Datelike, Local, NaiveDateTime, TimeZone, Timelike};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::model::{Item, Kind, dated_dir, sanitize};
-use crate::wpd::{self, Conn};
+use crate::source::{Conn, DeviceInfo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -50,8 +50,7 @@ pub enum Layout {
 }
 
 pub struct Job {
-    pub device_id: String,
-    pub device_name: String,
+    pub device: DeviceInfo,
     /// Files and/or folders. Folders are expanded recursively.
     pub sources: Vec<Item>,
     pub dest: PathBuf,
@@ -113,7 +112,6 @@ pub fn start(job: Job, on_update: impl Fn() + Send + Sync + 'static) -> Arc<Prog
     thread::Builder::new()
         .name("mackup-export".into())
         .spawn(move || {
-            wpd::com_init();
             let outcome = run(&job, &p, &on_update).unwrap_or_else(|e| Outcome {
                 fatal: Some(format!("{e:#}")),
                 ..Default::default()
@@ -140,7 +138,7 @@ enum Msg {
 
 fn run(job: &Job, p: &Progress, notify: &(impl Fn() + Send + Sync)) -> Result<Outcome> {
     fs::create_dir_all(&job.dest).with_context(|| format!("creating {}", job.dest.display()))?;
-    let mut dev = Conn::open(&job.device_id)?;
+    let mut dev = Conn::open(&job.device)?;
 
     // 1. Expand folders into a flat list of files, keeping each file's relative folder.
     p.set_current("Listing files…");
@@ -182,7 +180,7 @@ fn run(job: &Job, p: &Progress, notify: &(impl Fn() + Send + Sync)) -> Result<Ou
     let (sink, output) = match job.format {
         Format::Originals => (Sink::Files { root: job.dest.clone(), cur: None }, job.dest.clone()),
         Format::Zip => {
-            let base = sanitize(&format!("Mackup {} {}", job.device_name, stamp));
+            let base = sanitize(&format!("Mackup {} {}", job.device.name, stamp));
             let final_path = unique_path(&job.dest.join(format!("{base}.zip")));
             let part = final_path.with_extension("zip.part");
             let f = File::create(&part).with_context(|| format!("creating {}", part.display()))?;
@@ -214,7 +212,7 @@ fn run(job: &Job, p: &Progress, notify: &(impl Fn() + Send + Sync)) -> Result<Ou
     outcome.errors = std::mem::take(&mut *errors.lock().unwrap());
     if !outcome.errors.is_empty() || outcome.fatal.is_some() {
         let log = job.dest.join(format!("Mackup errors {stamp}.txt"));
-        let mut text = format!("Mackup export {stamp}\nDevice: {}\n\n", job.device_name);
+        let mut text = format!("Mackup export {stamp}\nDevice: {} (read over {})\n\n", job.device.name, job.device.proto.short());
         if let Some(f) = &outcome.fatal {
             text += &format!("FATAL: {f}\n\n");
         }
@@ -338,7 +336,7 @@ fn fetch_one(
             return Fetch::WriterGone;
         }
         let mut sent = 0u64;
-        let res = dev.dev().read_file(&f.item.id, &p.cancel, |b| {
+        let res = dev.read_file(&f.item.id, &p.cancel, |b| {
             tx.send(Msg::Chunk(b.to_vec())).map_err(|_| anyhow!("writer stopped"))?;
             sent += b.len() as u64;
             p.done_bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
@@ -393,9 +391,11 @@ fn collect(dev: &mut Conn, folder: &Item, rel: &str, out: &mut Vec<(Item, String
         return Ok(());
     }
     p.set_current(format!("Listing {rel}…"));
-    let ids = dev.retry(|d| d.children(&folder.id)).with_context(|| format!("listing {rel}"))?;
-    for id in ids {
-        let item = dev.retry(|d| d.item(&id, &folder.id)).with_context(|| format!("reading {rel}/{id}"))?;
+    let (items, errors) = dev.list(&folder.id).with_context(|| format!("listing {rel}"))?;
+    if let Some(e) = errors.first() {
+        bail!("reading {rel}: {e}");
+    }
+    for item in items {
         if item.kind == Kind::Folder {
             let sub = join(rel, &sanitize(&item.name));
             collect(dev, &item, &sub, out, p)?;

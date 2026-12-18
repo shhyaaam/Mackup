@@ -1,43 +1,84 @@
-//! `mackup --probe [out_dir]`: headless self-test against the connected device.
-//! It lists devices, scans the library, times a thumbnail and raw reads, and runs a small
-//! ZIP export and an originals export, then verifies both.
+//! Headless self-tests against the connected device. Everything here is read only on the
+//! device; exports are written to the given output folder on this PC.
+//!
+//! * `mackup --probe [out_dir] [--afc|--wpd]`: scan, thumbnail, header read, raw read
+//!   speed, a ZIP export (verified) and an originals export run twice (incremental).
+//! * `mackup --bench-read [--afc|--wpd]`: raw read throughput with 1, 2 and 3 connections.
+//!
+//! Without `--afc`/`--wpd` the first device is used, which is the iPhone over AFC when
+//! AFC is available. Run once with each flag to compare the two protocols.
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
 use crate::export::{self, Format, Job, Layout};
-use crate::model::human_size;
-use crate::wpd::{self, Conn, Device};
+use crate::model::{Item, exif_orientation, human_size};
+use crate::source::{self, Conn, DeviceInfo, Protocol};
+use crate::wpd;
 
-pub fn run(out: PathBuf) -> Result<()> {
+/// Pick the device to test, honouring `--afc` / `--wpd`.
+fn pick_device(args: &[String]) -> Result<DeviceInfo> {
     wpd::com_init();
-    let devices = wpd::list_devices()?;
-    println!("devices: {devices:?}");
-    let Some(d) = devices.first() else { bail!("no WPD device connected") };
-    let mut dev = Conn::open(&d.id)?;
+    let devices = source::list_devices().map_err(anyhow::Error::msg)?;
+    for d in &devices {
+        println!(
+            "device: {} [{}] {}{}",
+            d.name,
+            d.proto.short(),
+            d.id,
+            d.note.as_ref().map(|n| format!("  (why not AFC: {n})")).unwrap_or_default()
+        );
+    }
+    let want = if args.iter().any(|a| a == "--wpd") {
+        Some(Protocol::Wpd)
+    } else if args.iter().any(|a| a == "--afc") {
+        Some(Protocol::Afc)
+    } else {
+        None
+    };
+    let pick = match want {
+        // An iPhone over AFC also exists over WPD, as its fallback.
+        Some(Protocol::Wpd) => devices
+            .iter()
+            .find_map(|d| d.fallback.as_deref().cloned())
+            .or_else(|| devices.iter().find(|d| d.proto == Protocol::Wpd && d.is_apple()).cloned())
+            .or_else(|| devices.iter().find(|d| d.proto == Protocol::Wpd).cloned()),
+        Some(p) => devices.iter().find(|d| d.proto == p).cloned(),
+        None => devices.first().cloned(),
+    };
+    match pick {
+        Some(d) => {
+            println!("using: {} over {}", d.name, d.proto.short());
+            Ok(d)
+        }
+        None => bail!("no matching device connected"),
+    }
+}
+
+pub fn run(out: PathBuf, args: &[String]) -> Result<()> {
+    let d = pick_device(args)?;
+    let mut conn = Conn::open(&d)?;
 
     let t = Instant::now();
-    let mut media = Vec::new();
-    let never = std::sync::atomic::AtomicBool::new(false);
+    let mut media: Vec<Item> = Vec::new();
+    let never = AtomicBool::new(false);
     let mut last_print = Instant::now();
-    let mut progress = 0usize;
-    let mode = crate::workers::scan_media(
-        &mut dev,
+    crate::workers::scan_media(
+        &mut conn,
+        d.media_root(),
         &never,
         &mut |items| media.extend(items),
         &mut |n| {
-            progress = n;
             if last_print.elapsed() > Duration::from_secs(3) {
                 last_print = Instant::now();
-                println!("[{:6.1}s] {n} objects ({:.0}/s)", t.elapsed().as_secs_f64(), n as f64 / t.elapsed().as_secs_f64());
+                println!("[{:6.1}s] {n} folders", t.elapsed().as_secs_f64());
             }
         },
         &mut |e| println!("UNREADABLE {e}"),
-    );
-    mode?;
+    )?;
     let dt = t.elapsed().as_secs_f64();
     let bytes: u64 = media.iter().map(|m| m.size).sum();
     println!(
@@ -49,15 +90,22 @@ pub fn run(out: PathBuf) -> Result<()> {
     );
     let dated = media.iter().filter(|m| m.date.is_some()).count();
     println!("dated: {dated}/{}", media.len());
+    // Newest first, as the UI shows them.
+    media.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| a.name.cmp(&b.name)));
     for m in media.iter().take(3) {
-        println!("  sample: {} {} {:?} {:?}", m.name, human_size(m.size), m.date, m.kind);
+        println!("  sample: {} {} {:?} {:?}", m.id, human_size(m.size), m.date, m.kind);
     }
     if media.is_empty() {
         bail!("no media found (is the phone unlocked and trusted?)");
     }
 
+    // Thumbnails.
     let t = Instant::now();
-    match dev.dev().thumbnail(&media[0].id) {
+    let thumb = match &mut conn {
+        Conn::Afc(c) => c.photos_thumbnail(&media[0].id),
+        Conn::Wpd(c) => c.dev().thumbnail(&media[0].id),
+    };
+    match thumb {
         Ok(b) => println!(
             "thumbnail: {} bytes in {:?}, decodes: {}",
             b.len(),
@@ -67,13 +115,26 @@ pub fn run(out: PathBuf) -> Result<()> {
         Err(e) => println!("thumbnail: FAILED {e:#}"),
     }
 
+    // Header reads (orientation): cheap on AFC only.
+    if conn.cheap_partial_reads() {
+        let t = Instant::now();
+        let mut found = 0;
+        let sample: Vec<&Item> = media.iter().filter(|m| m.kind == crate::model::Kind::Image).take(20).collect();
+        for m in &sample {
+            if let Ok(h) = conn.read_head(&m.id, 64 * 1024) {
+                if exif_orientation(&h).is_some() {
+                    found += 1;
+                }
+            }
+        }
+        println!("header reads: {} files in {:?}, orientation found in {found}", sample.len(), t.elapsed());
+    }
+
     // Raw device read throughput over the first ~200 MB.
     let t = Instant::now();
-    let mut total = 0u64;
-    let mut mismatched = 0;
-    let mut n = 0;
+    let (mut total, mut mismatched, mut n) = (0u64, 0, 0);
     for m in &media {
-        let got = dev.retry(|x| x.read_file(&m.id, &never, |_| Ok(())))?;
+        let got = conn.read_file(&m.id, &never, |_| Ok(()))?;
         if got != m.size {
             mismatched += 1;
         }
@@ -89,19 +150,15 @@ pub fn run(out: PathBuf) -> Result<()> {
         human_size(total),
         human_size((total as f64 / dt) as u64)
     );
+    // Release this connection before the exports open their own: on WPD, files this
+    // connection just read can be reported "in use" to another one.
+    drop(conn);
 
     // Real exports through the engine.
     let sample: Vec<_> = media.iter().take(60).cloned().collect();
     let sample_bytes: u64 = sample.iter().map(|m| m.size).sum();
     for (format, layout) in [(Format::Zip, Layout::Dated), (Format::Originals, Layout::Dated), (Format::Originals, Layout::Dated)] {
-        let job = Job {
-            device_id: d.id.clone(),
-            device_name: d.name.clone(),
-            sources: sample.clone(),
-            dest: out.clone(),
-            format,
-            layout,
-        };
+        let job = Job { device: d.clone(), sources: sample.clone(), dest: out.clone(), format, layout };
         let p = export::start(job, || {});
         while !p.finished.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(50));
@@ -138,26 +195,22 @@ pub fn run(out: PathBuf) -> Result<()> {
     Ok(())
 }
 
-/// `mackup --bench-read`: raw read throughput with 1, 2 and 3 parallel connections.
-pub fn bench_read() -> Result<()> {
-    wpd::com_init();
-    let devices = wpd::list_devices()?;
-    let Some(d) = devices.first() else { bail!("no device") };
-    let dev = Device::open(&d.id)?;
-    let storage = dev.children("DEVICE")?;
-    let months = dev.children(&storage[0])?;
-    let mut files = Vec::new();
-    for m in months.iter().take(40) {
-        for c in dev.children(m)? {
-            let it = dev.item(&c, m)?;
-            if it.kind.is_media() && it.size > 1_000_000 && it.size < 30_000_000 {
-                files.push(it);
-            }
-        }
-        if files.len() > 400 {
-            break;
-        }
-    }
+/// Raw read throughput with 1, 2 and 3 parallel connections.
+pub fn bench_read(args: &[String]) -> Result<()> {
+    let d = pick_device(args)?;
+    let mut conn = Conn::open(&d)?;
+    let mut files: Vec<Item> = Vec::new();
+    let never = AtomicBool::new(false);
+    crate::workers::scan_media(
+        &mut conn,
+        d.media_root(),
+        &never,
+        &mut |items| files.extend(items.into_iter().filter(|it| it.size > 1_000_000 && it.size < 30_000_000)),
+        &mut |_| {},
+        &mut |_| {},
+    )?;
+    drop(conn);
+    println!("{} files between 1 and 30 MB", files.len());
     let mut off = 0;
     for threads in [1usize, 2, 3, 1] {
         let budget: u64 = 150 << 20;
@@ -168,18 +221,20 @@ pub fn bench_read() -> Result<()> {
             picked.push(files[off].clone());
             off += 1;
         }
-        let id = d.id.clone();
+        if picked.is_empty() {
+            println!("not enough files left for {threads} reader(s)");
+            break;
+        }
         let t = Instant::now();
-        let total = std::sync::atomic::AtomicU64::new(0);
+        let total = AtomicU64::new(0);
         std::thread::scope(|s| {
             for part in picked.chunks(picked.len().div_ceil(threads)) {
-                let (id, total) = (id.clone(), &total);
+                let (d, total) = (&d, &total);
                 s.spawn(move || {
-                    wpd::com_init();
-                    let dev = Device::open(&id).unwrap();
-                    let never = std::sync::atomic::AtomicBool::new(false);
+                    let Ok(mut c) = Conn::open(d) else { return };
+                    let never = AtomicBool::new(false);
                     for f in part {
-                        if let Ok(n) = dev.read_file(&f.id, &never, |_| Ok(())) {
+                        if let Ok(n) = c.read_file(&f.id, &never, |_| Ok(())) {
                             total.fetch_add(n, Ordering::Relaxed);
                         }
                     }

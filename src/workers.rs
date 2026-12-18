@@ -1,5 +1,5 @@
 //! Background threads for one connected device: library scan, thumbnails and the file browser.
-//! Each thread owns its own WPD connection so the UI never blocks on USB I/O.
+//! Each thread owns its own connection (AFC or WPD) so the UI never blocks on USB I/O.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -12,8 +12,9 @@ use eframe::egui;
 
 use image::metadata::Orientation;
 
-use crate::model::{Item, Kind, exif_orientation};
-use crate::wpd::{self, Conn, DeviceInfo};
+use crate::afc;
+use crate::model::{Item, Kind, exif_orientation, exif_thumbnail};
+use crate::source::{Conn, DeviceInfo};
 
 pub enum ScanMsg {
     Items(Vec<Item>),
@@ -33,8 +34,8 @@ pub enum BrowseMsg {
 pub struct Session {
     pub device: DeviceInfo,
     pub scan_rx: Receiver<ScanMsg>,
-    /// (object id, file name) of a tile that needs a thumbnail.
-    pub thumb_tx: Sender<(String, String)>,
+    /// A tile that needs a thumbnail.
+    pub thumb_tx: Sender<Item>,
     /// (object id, image). The same id can arrive twice: first the raw thumbnail, then
     /// a rotated one once the photo's EXIF orientation is known.
     pub thumb_rx: Receiver<(String, Option<egui::ColorImage>)>,
@@ -63,34 +64,34 @@ impl Session {
 
         let (scan_tx, scan_rx) = unbounded();
         {
-            let (id, stop, ctx, scanning) = (device.id.clone(), stop.clone(), ctx.clone(), scanning.clone());
+            let (dev, stop, ctx, scanning) = (device.clone(), stop.clone(), ctx.clone(), scanning.clone());
             thread::Builder::new()
                 .name("mackup-scan".into())
                 .spawn(move || {
-                    scan_thread(&id, &stop, &scan_tx, &ctx);
+                    scan_thread(&dev, &stop, &scan_tx, &ctx);
                     scanning.store(false, Ordering::Relaxed);
                 })
                 .expect("spawn scan thread");
         }
 
-        let (thumb_tx, thumb_req_rx) = unbounded::<(String, String)>();
+        let (thumb_tx, thumb_req_rx) = unbounded::<Item>();
         let (thumb_res_tx, thumb_rx) = unbounded();
         {
-            let (id, stop, pause, ctx, scanning, stuck) =
-                (device.id.clone(), stop.clone(), pause_thumbs.clone(), ctx.clone(), scanning.clone(), transfer_stuck.clone());
+            let (dev, stop, pause, ctx, scanning, stuck) =
+                (device.clone(), stop.clone(), pause_thumbs.clone(), ctx.clone(), scanning.clone(), transfer_stuck.clone());
             thread::Builder::new()
                 .name("mackup-thumbs".into())
-                .spawn(move || thumb_thread(&id, &stop, &pause, &scanning, &stuck, &thumb_req_rx, &thumb_res_tx, &ctx))
+                .spawn(move || thumb_thread(&dev, &stop, &pause, &scanning, &stuck, &thumb_req_rx, &thumb_res_tx, &ctx))
                 .expect("spawn thumbnail thread");
         }
 
         let (browse_tx, browse_req_rx) = unbounded::<String>();
         let (browse_res_tx, browse_rx) = unbounded();
         {
-            let (id, ctx) = (device.id.clone(), ctx.clone());
+            let (dev, ctx) = (device.clone(), ctx.clone());
             thread::Builder::new()
                 .name("mackup-browse".into())
-                .spawn(move || browse_thread(&id, &browse_req_rx, &browse_res_tx, &ctx))
+                .spawn(move || browse_thread(&dev, &browse_req_rx, &browse_res_tx, &ctx))
                 .expect("spawn browse thread");
         }
 
@@ -99,9 +100,8 @@ impl Session {
 }
 
 /// Walk the whole device tree and stream every photo/video to the UI in batches.
-fn scan_thread(id: &str, stop: &AtomicBool, tx: &Sender<ScanMsg>, ctx: &egui::Context) {
-    wpd::com_init();
-    let mut conn = match Conn::open(id) {
+fn scan_thread(dev: &DeviceInfo, stop: &AtomicBool, tx: &Sender<ScanMsg>, ctx: &egui::Context) {
+    let mut conn = match Conn::open(dev) {
         Ok(c) => c,
         Err(e) => {
             let _ = tx.send(ScanMsg::Error(format!("{e:#}")));
@@ -111,6 +111,7 @@ fn scan_thread(id: &str, stop: &AtomicBool, tx: &Sender<ScanMsg>, ctx: &egui::Co
     };
     let res = scan_media(
         &mut conn,
+        dev.media_root(),
         stop,
         &mut |items| {
             let _ = tx.send(ScanMsg::Items(items));
@@ -136,13 +137,14 @@ fn scan_thread(id: &str, stop: &AtomicBool, tx: &Sender<ScanMsg>, ctx: &egui::Co
 /// instead of being silently dropped. Every media item is reported exactly once.
 pub fn scan_media(
     conn: &mut Conn,
+    root: &str,
     stop: &AtomicBool,
     on_items: &mut dyn FnMut(Vec<Item>),
     on_progress: &mut dyn FnMut(usize),
     on_unreadable: &mut dyn FnMut(String),
 ) -> anyhow::Result<()> {
     let mut seen: HashSet<String> = HashSet::new();
-    let mut stack = vec![("DEVICE".to_string(), "Device".to_string())];
+    let mut stack = vec![(root.to_string(), root.to_string())];
     let mut batch = Vec::new();
     let mut folders = 0usize;
     while let Some((folder, folder_name)) = stack.pop() {
@@ -150,39 +152,27 @@ pub fn scan_media(
             anyhow::bail!("cancelled");
         }
         folders += 1;
-        let children = match conn.retry(|d| d.children(&folder)) {
+        let (children, errors) = match conn.list(&folder) {
             Ok(c) => c,
-            Err(e) if folder == "DEVICE" => return Err(e),
+            Err(e) if folder == root => return Err(e),
             Err(e) => {
                 on_unreadable(format!("{folder_name}: {e:#}"));
                 continue;
             }
         };
-        // Apple's driver pages object metadata in from the phone lazily. Asking for the
-        // *last* child first makes it load the whole folder in one go; asking front to back
-        // pages it in slowly (~13 items/s vs thousands/s).
-        if let Some(last) = children.last() {
-            let _ = conn.dev().item(last, &folder);
+        for e in errors {
+            on_unreadable(format!("{folder_name}/{e}"));
         }
-        for child in children {
+        for item in children {
             if stop.load(Ordering::Relaxed) {
                 anyhow::bail!("cancelled");
             }
-            if seen.contains(&child) {
-                continue;
-            }
-            let item = match conn.retry(|d| d.item(&child, &folder)) {
-                Ok(i) => i,
-                Err(e) => {
-                    on_unreadable(format!("{folder_name}/{child}: {e:#}"));
-                    continue;
-                }
-            };
             match item.kind {
                 Kind::Folder => stack.push((item.id, item.name)),
                 k if k.is_media() => {
-                    seen.insert(item.id.clone());
-                    batch.push(item);
+                    if seen.insert(item.id.clone()) {
+                        batch.push(item);
+                    }
                 }
                 _ => {}
             }
@@ -201,23 +191,24 @@ pub fn scan_media(
 
 /// Serve thumbnail requests newest-first, so whatever is on screen right now loads first.
 ///
-/// Apple's thumbnails are in sensor orientation with no EXIF tag. The rotation exists only
-/// in the original file, and partial reads upset the driver, so it is fixed in a second,
-/// lower-priority phase: when no thumbnails are waiting, read the whole original (at USB
-/// speed), parse its orientation, and send a rotated replacement.
+/// * AFC: the Photos app's own thumbnail (`PhotoData/Thumbnails/V2/.../5005.JPG`), with the
+///   orientation checked from the first 64 KB of the original. Partial reads are fine here.
+/// * WPD: Apple's PTP thumbnails are in sensor orientation with no EXIF tag, and partial
+///   reads upset the driver, so the rotation is fixed in a second, lower-priority phase:
+///   when no thumbnails are waiting, read the whole original, parse its orientation, and
+///   send a rotated replacement.
 fn thumb_thread(
-    id: &str,
+    dev: &DeviceInfo,
     stop: &AtomicBool,
     pause: &AtomicBool,
     scanning: &AtomicBool,
     stuck: &AtomicBool,
-    rx: &Receiver<(String, String)>,
+    rx: &Receiver<Item>,
     tx: &Sender<(String, Option<egui::ColorImage>)>,
     ctx: &egui::Context,
 ) {
-    wpd::com_init();
-    let Ok(mut conn) = Conn::open(id) else { return };
-    let mut pending: Vec<(String, String)> = Vec::new();
+    let Ok(mut conn) = Conn::open(dev) else { return };
+    let mut pending: Vec<Item> = Vec::new();
     let mut to_orient: Vec<(String, image::DynamicImage)> = Vec::new();
     let mut orientations: HashMap<String, Orientation> = HashMap::new();
     let mut consecutive_failures = 0;
@@ -226,8 +217,8 @@ fn thumb_thread(
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        // Orientation reads move whole files over USB, so hold them back while the library
-        // scan is still running.
+        // WPD orientation reads move whole files over USB, so hold them back while the
+        // library scan is still running.
         let can_orient = !to_orient.is_empty() && !scanning.load(Ordering::Relaxed);
         if pending.is_empty() && !can_orient {
             match rx.recv_timeout(Duration::from_millis(250)) {
@@ -248,69 +239,82 @@ fn thumb_thread(
         }
 
         // Phase 1: thumbnails, newest request first.
-        if let Some((obj, name)) = pending.pop() {
-            let mut bytes = conn.dev().thumbnail(&obj);
-            if bytes.is_err() {
-                // Some items have no thumbnail, but a run of failures means the
-                // connection died (the phone locked, say). Reconnect and try once more.
-                consecutive_failures += 1;
-                if consecutive_failures >= 3 && conn.reconnect().is_ok() {
-                    consecutive_failures = 0;
-                    bytes = conn.dev().thumbnail(&obj);
-                }
-            } else {
-                consecutive_failures = 0;
-            }
-            if bytes.is_ok() {
-                failures_since_success = 0;
-                stuck.store(false, Ordering::Relaxed);
-            } else {
-                failures_since_success += 1;
-                if failures_since_success >= 12 {
-                    stuck.store(true, Ordering::Relaxed);
-                    ctx.request_repaint();
-                }
-            }
-            let img = bytes.ok().and_then(|b| decode_thumb(&b));
-            let mut out = img.as_ref().map(to_color_image);
-            if let Some(img) = img {
-                match orientations.get(&obj) {
-                    Some(o) => {
-                        let mut r = img;
-                        r.apply_orientation(*o);
-                        out = Some(to_color_image(&r));
+        if let Some(item) = pending.pop() {
+            let out = match &mut conn {
+                Conn::Afc(c) => {
+                    let mut img = afc_thumb(c, &item);
+                    if img.is_none() {
+                        consecutive_failures += 1;
+                        // A run of failures usually means the session dropped (phone locked).
+                        if consecutive_failures >= 3 && c.reconnect().is_ok() {
+                            consecutive_failures = 0;
+                            img = afc_thumb(c, &item);
+                        }
+                    } else {
+                        consecutive_failures = 0;
                     }
-                    None if has_exif_orientation(&name) => {
-                        to_orient.push((obj.clone(), img));
-                        if to_orient.len() > 400 {
-                            to_orient.remove(0);
+                    img.as_ref().map(to_color_image)
+                }
+                Conn::Wpd(c) => {
+                    let mut bytes = c.dev().thumbnail(&item.id);
+                    if bytes.is_err() {
+                        // Some items have no thumbnail, but a run of failures means the
+                        // connection died (the phone locked, say). Reconnect and try once more.
+                        consecutive_failures += 1;
+                        if consecutive_failures >= 3 && c.reconnect().is_ok() {
+                            consecutive_failures = 0;
+                            bytes = c.dev().thumbnail(&item.id);
+                        }
+                    } else {
+                        consecutive_failures = 0;
+                    }
+                    if bytes.is_ok() {
+                        failures_since_success = 0;
+                        stuck.store(false, Ordering::Relaxed);
+                    } else {
+                        failures_since_success += 1;
+                        if failures_since_success >= 12 {
+                            stuck.store(true, Ordering::Relaxed);
+                            ctx.request_repaint();
                         }
                     }
-                    None => {}
+                    let img = bytes.ok().and_then(|b| decode_thumb(&b));
+                    let mut out = img.as_ref().map(to_color_image);
+                    if let Some(img) = img {
+                        match orientations.get(&item.id) {
+                            Some(o) => {
+                                let mut r = img;
+                                r.apply_orientation(*o);
+                                out = Some(to_color_image(&r));
+                            }
+                            None if has_exif_orientation(&item.name) => {
+                                to_orient.push((item.id.clone(), img));
+                                if to_orient.len() > 400 {
+                                    to_orient.remove(0);
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    out
                 }
-            }
-            if tx.send((obj, out)).is_err() {
+            };
+            if tx.send((item.id, out)).is_err() {
                 return;
             }
             ctx.request_repaint();
             continue;
         }
 
-        // Phase 2: idle, so fix the orientation of recently shown photos.
+        // Phase 2 (WPD only): idle, so fix the orientation of recently shown photos.
         if !can_orient {
             continue;
         }
         if let Some((obj, mut img)) = to_orient.pop() {
-            let mut head = Vec::with_capacity(128 * 1024);
-            let never = AtomicBool::new(false);
-            let read = conn.dev().read_file(&obj, &never, |b| {
-                let room = (128 * 1024usize).saturating_sub(head.len());
-                head.extend_from_slice(&b[..b.len().min(room)]);
-                Ok(()) // keep reading to the end: never abandon a stream part-way
-            });
-            let o = read
+            let o = conn
+                .read_head(&obj, 128 * 1024)
                 .ok()
-                .and_then(|_| exif_orientation(&head))
+                .and_then(|head| exif_orientation(&head))
                 .and_then(|v| Orientation::from_exif(v as u8))
                 .unwrap_or(Orientation::NoTransforms);
             orientations.insert(obj.clone(), o);
@@ -322,6 +326,48 @@ fn thumb_thread(
                 ctx.request_repaint();
             }
         }
+    }
+}
+
+/// An upright thumbnail over AFC.
+fn afc_thumb(c: &mut afc::Conn, item: &Item) -> Option<image::DynamicImage> {
+    let ext = item.name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    if let Some(mut img) = c.photos_thumbnail(&item.id).ok().and_then(|b| decode_thumb(&b)) {
+        // The Photos app renders these upright. Guard anyway: if the photo is rotated 90°
+        // but the thumbnail is still landscape, it is in sensor orientation, so rotate it.
+        if has_exif_orientation(&item.name) && img.width() > img.height() {
+            if let Some(o) = c.read_head(&item.id, 64 * 1024).ok().and_then(|h| exif_orientation(&h)) {
+                if (5..=8).contains(&o) {
+                    if let Some(o) = Orientation::from_exif(o as u8) {
+                        img.apply_orientation(o);
+                    }
+                }
+            }
+        }
+        return Some(img);
+    }
+    // No Photos thumbnail (a file outside the camera roll, say): make one from the file.
+    match ext.as_str() {
+        "jpg" | "jpeg" => {
+            let head = c.read_head(&item.id, 256 * 1024).ok()?;
+            let mut img = decode_thumb(exif_thumbnail(&head)?)?;
+            // EXIF thumbnails are stored in sensor orientation.
+            if let Some(o) = exif_orientation(&head).and_then(|v| Orientation::from_exif(v as u8)) {
+                img.apply_orientation(o);
+            }
+            Some(img)
+        }
+        "png" if item.size <= 8 << 20 => {
+            let mut bytes = Vec::with_capacity(item.size as usize);
+            let never = AtomicBool::new(false);
+            c.read_file(&item.id, &never, |b| {
+                bytes.extend_from_slice(b);
+                Ok(())
+            })
+            .ok()?;
+            decode_thumb(&bytes)
+        }
+        _ => None,
     }
 }
 
@@ -347,9 +393,8 @@ fn to_color_image(img: &image::DynamicImage) -> egui::ColorImage {
     egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
 }
 
-fn browse_thread(id: &str, rx: &Receiver<String>, tx: &Sender<BrowseMsg>, ctx: &egui::Context) {
-    wpd::com_init();
-    let mut conn = match Conn::open(id) {
+fn browse_thread(dev: &DeviceInfo, rx: &Receiver<String>, tx: &Sender<BrowseMsg>, ctx: &egui::Context) {
+    let mut conn = match Conn::open(dev) {
         Ok(c) => c,
         Err(e) => {
             // Report the failure for every request so the UI isn't left waiting.
@@ -361,9 +406,8 @@ fn browse_thread(id: &str, rx: &Receiver<String>, tx: &Sender<BrowseMsg>, ctx: &
         }
     };
     while let Ok(parent) = rx.recv() {
-        let msg = match conn.retry(|d| d.children(&parent)) {
-            Ok(ids) => {
-                let mut items: Vec<Item> = ids.iter().filter_map(|c| conn.retry(|d| d.item(c, &parent)).ok()).collect();
+        let msg = match conn.list(&parent) {
+            Ok((mut items, _)) => {
                 items.sort_by(|a, b| {
                     (a.kind != Kind::Folder, a.name.to_lowercase()).cmp(&(b.kind != Kind::Folder, b.name.to_lowercase()))
                 });

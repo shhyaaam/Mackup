@@ -25,7 +25,8 @@ use crate::settings::{
     self, ACCENT_PRESETS, DARK_LEVELS, LIGHT_LEVELS, Palette, Settings, ThemeMode, bold, bold_family,
 };
 use crate::workers::{BrowseMsg, ScanMsg, Session};
-use crate::wpd::{self, DeviceInfo};
+use crate::source::{self, DeviceInfo, Protocol};
+use crate::wpd;
 
 const SIDEBAR_W: f32 = 300.0;
 
@@ -268,6 +269,37 @@ fn list_row(
     (resp.clicked() && !chev_clicked, chev_clicked)
 }
 
+/// Which protocol the connected device is read over. AFC is the fast, direct path; WPD is
+/// shown in amber when an iPhone had to fall back to it.
+fn protocol_badge(ui: &mut Ui, pal: &Palette, st: &Settings, d: &DeviceInfo) {
+    let fallback = d.proto == Protocol::Wpd && d.is_apple();
+    let (fg, bg, text) = match d.proto {
+        Protocol::Afc => (pal.accent_text, pal.accent_soft, "AFC · direct"),
+        Protocol::Wpd if fallback => (pal.warn, pal.warn.gamma_multiply(0.16), "WPD · fallback"),
+        Protocol::Wpd => (pal.muted, pal.well, "WPD"),
+    };
+    let r = Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(255))
+        .inner_margin(Margin::symmetric(12, 7))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.0, fg);
+                ui.label(RichText::new(text).color(fg).family(bold_family()).size(st.font_size * 0.88));
+            });
+        })
+        .response;
+    let mut tip = format!("Protocol: {}
+{}", d.proto.short(), d.proto.describe());
+    if let Some(n) = &d.note {
+        tip.push_str(&format!("
+
+Why not AFC: {n}"));
+    }
+    r.on_hover_text(tip);
+}
+
 fn thousands(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -381,15 +413,15 @@ pub struct MackupApp {
     last_dest: Option<PathBuf>,
 }
 
-fn root_item() -> Item {
-    Item { id: "DEVICE".into(), parent: String::new(), name: "Device".into(), size: 0, date: None, kind: Kind::Folder }
+fn root_item(id: &str) -> Item {
+    Item { id: id.into(), parent: String::new(), name: "Device".into(), size: 0, date: None, kind: Kind::Folder }
 }
 
 fn poll_devices() -> Result<Vec<DeviceInfo>, String> {
     // Run on a fresh MTA thread: the UI thread is an OLE STA owned by the windowing layer.
     std::thread::spawn(|| {
         wpd::com_init();
-        wpd::list_devices().map_err(|e| format!("{e:#}"))
+        source::list_devices()
     })
     .join()
     .unwrap_or_else(|_| Err("device enumeration crashed".into()))
@@ -427,7 +459,7 @@ impl MackupApp {
             dirty: true,
             thumbs: HashMap::new(),
             frame_no: 0,
-            path: vec![root_item()],
+            path: vec![root_item("DEVICE")],
             listing: None,
             file_sel: HashMap::new(),
             dialog: None,
@@ -460,6 +492,7 @@ impl MackupApp {
     }
 
     fn connect(&mut self, device: DeviceInfo, ctx: &egui::Context) {
+        let root = device.root_id();
         self.session = Some(Session::start(device, ctx.clone()));
         self.items.clear();
         self.unreadable.clear();
@@ -470,7 +503,7 @@ impl MackupApp {
         self.scan = ScanState::Scanning { folders: 0 };
         self.date_filter = DateFilter::All;
         self.dirty = true;
-        self.path = vec![root_item()];
+        self.path = vec![root_item(root)];
         self.request_listing();
     }
 
@@ -483,6 +516,17 @@ impl MackupApp {
 
     /// Drain all worker channels.
     fn pump(&mut self, ctx: &egui::Context) {
+        // AFC failed after connecting: switch to the same phone over WPD.
+        let fallback = self.session.as_ref().and_then(|s| {
+            let failed = s.device.proto == Protocol::Afc && matches!(self.scan, ScanState::Error(_));
+            failed.then(|| s.device.fallback.clone()).flatten()
+        });
+        if let Some(mut fb) = fallback {
+            if let ScanState::Error(e) = &self.scan {
+                fb.note = Some(format!("AFC failed: {e}"));
+            }
+            self.connect(*fb, ctx);
+        }
         let Some(s) = &self.session else { return };
         for msg in s.scan_rx.try_iter() {
             match msg {
@@ -625,7 +669,12 @@ impl MackupApp {
                 .show_ui(ui, |ui| {
                     for d in &self.devices {
                         let on = self.session.as_ref().is_some_and(|s| s.device.id == d.id);
-                        if ui.selectable_label(on, &d.name).clicked() {
+                        let label = format!("{}  ·  {}", d.name, d.proto.short());
+                        let mut r = ui.selectable_label(on, label);
+                        if let Some(n) = &d.note {
+                            r = r.on_hover_text(n);
+                        }
+                        if r.clicked() {
                             pick = Some(d.clone());
                         }
                     }
@@ -639,6 +688,9 @@ impl MackupApp {
             if icon_button(ui, &pal, &st, Icon::Refresh, "Reconnect and rescan").clicked() {
                 self.session = None;
                 self.refresh_devices(ui.ctx());
+            }
+            if let Some(s) = &self.session {
+                protocol_badge(ui, &pal, &st, &s.device);
             }
             ui.add_space(8.0);
             segmented(ui, &pal, &st, &[(Tab::Photos, "Photos"), (Tab::Files, "Files")], &mut self.tab, false);
@@ -1043,7 +1095,7 @@ impl MackupApp {
 
         let mut clicked: Option<(usize, egui::Modifiers)> = None;
         let mut group_toggle: Option<usize> = None;
-        let mut requests: Vec<(String, String)> = Vec::new();
+        let mut requests: Vec<Item> = Vec::new();
         let frame_no = self.frame_no;
 
         ScrollArea::vertical().id_salt("grid").auto_shrink(false).show_viewport(ui, |ui, vp| {
@@ -1113,7 +1165,7 @@ impl MackupApp {
                                 Some(Thumb::Failed) => placeholder(p, &pal, img_area, tr, &item.name, true),
                                 None => {
                                     placeholder(p, &pal, img_area, tr, &item.name, false);
-                                    requests.push((item.id.clone(), item.name.clone()));
+                                    requests.push(item.clone());
                                 }
                             }
                             let p = ui.painter();
@@ -1172,8 +1224,9 @@ impl MackupApp {
         });
 
         if let Some(s) = &self.session {
-            for (id, name) in requests {
-                if s.thumb_tx.send((id.clone(), name)).is_ok() {
+            for item in requests {
+                let id = item.id.clone();
+                if s.thumb_tx.send(item).is_ok() {
                     self.thumbs.insert(id, Thumb::Requested);
                 }
             }
@@ -1564,8 +1617,7 @@ impl MackupApp {
             if let (Some(dest), Some(s)) = (d.dest, &self.session) {
                 self.last_dest = Some(dest.clone());
                 let job = Job {
-                    device_id: s.device.id.clone(),
-                    device_name: s.device.name.clone(),
+                    device: s.device.clone(),
                     sources: d.sources,
                     dest,
                     format: d.format,

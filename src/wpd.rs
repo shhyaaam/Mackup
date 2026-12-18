@@ -5,6 +5,11 @@
 //!
 //! Every thread that talks to a device must call [`com_init`] and open its *own*
 //! [`Device`]; COM objects are never shared across threads.
+//!
+//! # Read only
+//! Devices are opened with `GENERIC_READ` only (never the driver's default read/write
+//! access), and only enumeration, property reads and resource *reads* are used. Nothing
+//! creates, deletes, renames or writes objects.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -116,14 +121,10 @@ impl Device {
             let dev: IPortableDevice =
                 CoCreateInstance(&PortableDeviceFTM, None, CLSCTX_INPROC_SERVER)?;
             let id = wide(device_id);
-            if dev.Open(PCWSTR(id.as_ptr()), &client).is_err() {
-                // Some drivers reject read-only access requests; fall back to defaults.
-                let client: IPortableDeviceValues =
-                    CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER)?;
-                client.SetStringValue(&WPD_CLIENT_NAME, w!("Mackup"))?;
-                dev.Open(PCWSTR(id.as_ptr()), &client)
-                    .context("opening device (is the iPhone unlocked and trusted?)")?;
-            }
+            // Read-only access, always. If a driver refused it we would rather fail than
+            // fall back to its default (read/write) access.
+            dev.Open(PCWSTR(id.as_ptr()), &client)
+                .context("opening device read-only (is the iPhone unlocked and trusted?)")?;
             let content = dev.Content()?;
             let props = content.Properties()?;
             let res = content.Transfer()?;

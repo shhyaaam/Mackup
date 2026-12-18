@@ -5,6 +5,24 @@ Fast, reliable iPhone photo backup for Windows, written entirely in Rust.
 Connect an iPhone over USB, browse its photos and videos grouped by date, and back them up
 to any folder as a ZIP archive or as the original files.
 
+## How it reads the iPhone (read only)
+
+Mackup never changes anything on the device. It has two ways in, chosen automatically and
+shown as a badge next to the device picker:
+
+| Protocol | When | What it is |
+|---|---|---|
+| **AFC · direct** (preferred) | Apple Mobile Device Service is running and the iPhone trusts this PC | Apple's own file protocol (usbmux → lockdown → AFC), the path iTunes/Finder use. Fast directory listing, plain 1 MB reads, partial reads allowed (cheap orientation checks). Thumbnails come from the Photos app's own `PhotoData/Thumbnails/V2/.../5005.JPG`. Implemented with the pure-Rust [`idevice`](https://crates.io/crates/idevice) crate. |
+| **WPD · fallback** (amber) | AFC isn't available, or fails after connecting | Windows Portable Devices: PTP through Apple's driver. Hover the badge to see why AFC wasn't used. Also used for non-Apple devices (shown as plain **WPD**). |
+
+Read-only guarantees:
+
+- **AFC**: only `ReadDir`, `GetFileInfo`, `FileOpen` in read-only mode, `Read` and `FileClose`.
+  Mackup never pairs: it uses the pairing record Windows already has, so an untrusted phone
+  falls back to WPD instead of being paired.
+- **WPD**: devices are opened with `GENERIC_READ` only (there is no fallback to read/write
+  access); only enumeration, property reads and resource reads are used.
+
 ## Features
 
 - **Layout**: a docked sidebar (filters), header (device, Photos/Files, scan status, settings)
@@ -43,7 +61,8 @@ to any folder as a ZIP archive or as the original files.
 ## Requirements
 
 - Windows 10/11.
-- Apple's USB driver: install **Apple Devices** (Microsoft Store) or **iTunes**.
+- Apple's USB driver: install **Apple Devices** (Microsoft Store) or **iTunes**. This also
+  provides Apple Mobile Device Service, which the AFC protocol needs.
 - The iPhone must be **unlocked** and must **trust** this computer.
 
 Tip: on the iPhone, *Settings › Photos › Transfer to Mac or PC › Keep Originals* exports HEIC
@@ -68,9 +87,14 @@ and the sccache folder from Microsoft Defender real-time scanning, or put them o
 ## Diagnostics
 
 ```powershell
-cargo run --release -- --probe C:\temp\mackup-probe   # scan + read speed + real ZIP/originals exports, ZIP verified
-cargo run --release -- --bench-read                    # raw USB read throughput, 1-3 parallel readers
+cargo run --release -- --probe C:\temp\mackup-probe          # scan + thumbnail + read speed + ZIP/originals exports, ZIP verified
+cargo run --release -- --probe C:\temp\mackup-probe --afc    # force AFC
+cargo run --release -- --probe C:\temp\mackup-probe --wpd    # force WPD, to compare
+cargo run --release -- --bench-read [--afc|--wpd]             # raw read throughput, 1-3 parallel connections
 ```
+
+Both list every device with its protocol and, for an iPhone on WPD, why AFC wasn't used.
+Everything they do on the phone is read only; exports go to the given folder.
 
 ## Measured on an iPhone 13 Pro (24,854 items, 117.6 GB)
 
@@ -91,7 +115,7 @@ cargo run --release -- --bench-read                    # raw USB read throughput
 | ZIP check | every entry read back with a correct CRC |
 | Library scan, first time after plugging in | 6.6 min |
 
-## Notes on Apple's Windows driver
+## Notes on Apple's Windows driver (WPD)
 
 - **Keep the iPhone unlocked.** A locked phone makes the driver stall requests or abort them
   (`0x800703E3`). Mackup retries and reconnects, but setting Auto-Lock to *Never* during a
@@ -109,7 +133,9 @@ cargo run --release -- --bench-read                    # raw USB read throughput
 
 | File | Purpose |
 |---|---|
-| `src/wpd.rs` | Windows Portable Devices (COM) access: enumerate, list, read properties, stream files. |
+| `src/source.rs` | One read-only interface over both protocols: device discovery (AFC first, WPD fallback) and `Conn`. |
+| `src/afc.rs` | Read-only AFC access over usbmux/lockdown (`idevice` crate): list, stat, stream, header reads, Photos thumbnails. |
+| `src/wpd.rs` | Read-only Windows Portable Devices (COM) access: enumerate, list, read properties, stream files. |
 | `src/workers.rs` | Background scan, thumbnail and file-browser threads (one device connection each). |
 | `src/export.rs` | The export engine: pipelined, verified, retried and atomic. |
 | `src/model.rs` | Data types, date grouping, naming helpers. |
