@@ -1,6 +1,11 @@
 //! The Mackup user interface (egui).
+//!
+//! Layout: a docked sidebar (filters), header (device, tabs, status, settings) and footer
+//! (counts and export actions) around a scrollable viewer. All panels are always visible.
+//! Colours, radii, gaps, fonts and scale come from [`Settings`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::f32::consts::TAU;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -8,76 +13,271 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Id, Layout as ELayout, Margin,
-    Pos2, Rect, RichText, ScrollArea, Sense, Shadow, Stroke, TextureHandle, TextureOptions,
-    pos2, vec2,
+    Painter, Pos2, Rect, Response, RichText, ScrollArea, Sense, Shadow, Shape, Stroke, StrokeKind, TextStyle,
+    TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 
 use chrono::Datelike;
 
 use crate::export::{self, Format, Job, Layout, Progress};
 use crate::model::{DateKey, GroupBy, Item, Kind, human_size};
+use crate::settings::{
+    self, ACCENT_PRESETS, DARK_LEVELS, LIGHT_LEVELS, Palette, Settings, ThemeMode, bold, bold_family,
+};
 use crate::workers::{BrowseMsg, ScanMsg, Session};
 use crate::wpd::{self, DeviceInfo};
 
+const SIDEBAR_W: f32 = 300.0;
+
 // ---------------------------------------------------------------------------------------
-// Theme: minimal and flat. Every layer of depth is 5 RGB units darker than its parent.
+// Theme
 
-pub const FG: Color32 = Color32::from_rgb(0x25, 0x25, 0x25);
-pub const ACCENT: Color32 = Color32::from_rgb(0x22, 0xAA, 0xDD);
-const BASE: u8 = 0xDA;
-const STEP: u8 = 5;
-
-/// Background colour for nesting depth `d` (0 = window background #DADADA).
-pub fn layer(d: u8) -> Color32 {
-    let v = BASE.saturating_sub(STEP * d);
-    Color32::from_rgb(v, v, v)
-}
-
-pub fn apply_theme(ctx: &egui::Context) {
-    ctx.set_theme(egui::ThemePreference::Light);
+fn apply_style(ctx: &egui::Context, pal: &Palette, st: &Settings) {
+    ctx.set_theme(if pal.dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
+    let fs = st.font_size;
     ctx.all_styles_mut(|style| {
+        style.text_styles.insert(TextStyle::Body, FontId::proportional(fs));
+        style.text_styles.insert(TextStyle::Button, FontId::proportional(fs));
+        style.text_styles.insert(TextStyle::Small, FontId::proportional(fs * 0.85));
+        style.text_styles.insert(TextStyle::Heading, bold(fs * 1.7));
+        style.text_styles.insert(TextStyle::Monospace, FontId::monospace(fs * 0.95));
+
         let v = &mut style.visuals;
-        v.dark_mode = false;
-        v.override_text_color = Some(FG);
-        v.panel_fill = layer(0);
-        v.window_fill = layer(1);
-        v.window_stroke = Stroke::NONE;
-        v.window_shadow = Shadow::NONE;
-        v.popup_shadow = Shadow::NONE;
-        v.window_corner_radius = CornerRadius::same(8);
-        v.menu_corner_radius = CornerRadius::same(6);
-        v.faint_bg_color = layer(1);
-        v.extreme_bg_color = layer(2);
-        v.hyperlink_color = ACCENT;
-        v.selection.bg_fill = ACCENT;
+        v.dark_mode = pal.dark;
+        v.override_text_color = Some(pal.fg);
+        v.panel_fill = pal.bg;
+        v.window_fill = pal.panel;
+        v.window_stroke = Stroke::new(1.0, pal.border);
+        v.window_shadow = Shadow { offset: [0, 10], blur: 30, spread: 0, color: pal.shadow };
+        v.popup_shadow = Shadow { offset: [0, 6], blur: 16, spread: 0, color: pal.shadow };
+        v.window_corner_radius = CornerRadius::same(st.r_ctrl() + 4);
+        v.menu_corner_radius = CornerRadius::same(st.r_ctrl());
+        v.faint_bg_color = pal.tile;
+        v.extreme_bg_color = pal.control;
+        v.hyperlink_color = pal.accent_text;
+        v.selection.bg_fill = pal.accent;
         v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
         let w = &mut v.widgets;
-        for (wv, fill) in [
-            (&mut w.noninteractive, layer(1)),
-            (&mut w.inactive, layer(2)),
-            (&mut w.hovered, layer(3)),
-            (&mut w.active, ACCENT),
-            (&mut w.open, layer(3)),
+        for (wv, fill, stroke) in [
+            (&mut w.noninteractive, pal.panel, Stroke::NONE),
+            (&mut w.inactive, pal.control, Stroke::new(1.0, pal.border)),
+            (&mut w.hovered, pal.raised, Stroke::new(1.0, pal.border)),
+            (&mut w.active, pal.accent, Stroke::NONE),
+            (&mut w.open, pal.raised, Stroke::new(1.0, pal.border)),
         ] {
             wv.bg_fill = fill;
             wv.weak_bg_fill = fill;
-            wv.bg_stroke = Stroke::NONE;
-            wv.corner_radius = CornerRadius::same(4);
-            wv.fg_stroke = Stroke::new(1.5, FG);
+            wv.bg_stroke = stroke;
+            wv.corner_radius = CornerRadius::same(st.r_ctrl());
+            wv.fg_stroke = Stroke::new(1.5, pal.fg);
             wv.expansion = 0.0;
         }
+        w.noninteractive.fg_stroke = Stroke::new(1.0, pal.muted);
         w.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
-        style.spacing.item_spacing = vec2(8.0, 6.0);
-        style.spacing.button_padding = vec2(10.0, 5.0);
+        style.spacing.item_spacing = vec2(8.0, 8.0);
+        style.spacing.button_padding = vec2(14.0, 6.0);
+        style.spacing.interact_size.y = 30.0;
+        style.spacing.slider_rail_height = 6.0;
     });
 }
 
-fn panel_frame(depth: u8) -> Frame {
-    Frame::new().fill(layer(depth)).inner_margin(Margin::symmetric(12, 8))
+/// A docked panel: rounded, with a hairline border and a soft shadow.
+fn card(pal: &Palette, radius: u8, margin: Margin) -> Frame {
+    Frame::new()
+        .fill(pal.panel)
+        .corner_radius(CornerRadius::same(radius))
+        .stroke(Stroke::new(1.0, pal.border))
+        .inner_margin(margin)
+        .shadow(Shadow { offset: [0, 8], blur: 24, spread: 0, color: pal.shadow })
 }
 
-fn accent_button(text: &str) -> Button<'static> {
-    Button::new(RichText::new(text.to_string()).color(Color32::WHITE).strong()).fill(ACCENT)
+fn section_label(ui: &mut Ui, pal: &Palette, st: &Settings, text: &str) {
+    ui.label(RichText::new(text.to_uppercase()).font(bold(st.font_size * 0.82)).color(pal.muted));
+}
+
+fn soft_button(pal: &Palette, st: &Settings, text: &str) -> Button<'static> {
+    Button::new(RichText::new(text.to_string()).color(pal.fg).family(bold_family()))
+        .fill(pal.control)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(CornerRadius::same(st.r_ctrl()))
+        .min_size(vec2(0.0, 38.0))
+}
+
+fn accent_button(pal: &Palette, st: &Settings, text: &str) -> Button<'static> {
+    Button::new(RichText::new(text.to_string()).color(Color32::WHITE).family(bold_family()))
+        .fill(pal.accent)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(st.r_ctrl()))
+        .min_size(vec2(0.0, 40.0))
+}
+
+/// A segmented control. With `fill_width`, the segments share the available width.
+fn segmented<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    pal: &Palette,
+    st: &Settings,
+    opts: &[(T, &str)],
+    cur: &mut T,
+    fill_width: bool,
+) -> bool {
+    let mut changed = false;
+    let r = st.r_seg();
+    // Measure before the well's 4 px margin, so the control never grows its parent.
+    let outer = ui.available_width() - 8.0;
+    Frame::new()
+        .fill(pal.well)
+        .corner_radius(CornerRadius::same(r.saturating_add(4)))
+        .inner_margin(Margin::same(4))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding = vec2(10.0, 4.0);
+            ui.horizontal(|ui| {
+                let n = opts.len() as f32;
+                let w = if fill_width { ((outer - 4.0 * (n - 1.0)) / n).floor() } else { 0.0 };
+                for (v, label) in opts {
+                    let on = *cur == *v;
+                    let size = st.font_size * 0.95;
+                    let text = if on {
+                        RichText::new(*label).color(pal.fg).family(bold_family()).size(size)
+                    } else {
+                        RichText::new(*label).color(pal.muted).size(size)
+                    };
+                    let b = Button::new(text)
+                        .fill(if on { pal.raised } else { Color32::TRANSPARENT })
+                        .min_size(vec2(w, 30.0))
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(r));
+                    if ui.add(b).clicked() && !on {
+                        *cur = *v;
+                        changed = true;
+                    }
+                }
+            });
+        });
+    changed
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Refresh,
+    Gear,
+}
+
+fn paint_icon(p: &Painter, icon: Icon, c: Pos2, col: Color32) {
+    match icon {
+        Icon::Refresh => {
+            let r = 7.0;
+            let (a0, a1) = (0.7_f32, TAU - 0.5);
+            let pts: Vec<Pos2> = (0..=24)
+                .map(|i| {
+                    let a = a0 + (a1 - a0) * i as f32 / 24.0;
+                    c + vec2(a.cos(), a.sin()) * r
+                })
+                .collect();
+            let end = *pts.last().unwrap();
+            p.add(Shape::line(pts, Stroke::new(1.8, col)));
+            let tangent = vec2(-a1.sin(), a1.cos());
+            let normal = vec2(a1.cos(), a1.sin());
+            p.add(Shape::convex_polygon(
+                vec![end + tangent * 4.5, end - normal * 3.5, end + normal * 3.5],
+                col,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Gear => {
+            p.circle_stroke(c, 2.6, Stroke::new(1.7, col));
+            p.circle_stroke(c, 6.0, Stroke::new(1.7, col));
+            for i in 0..8 {
+                let a = i as f32 * TAU / 8.0;
+                let d = vec2(a.cos(), a.sin());
+                p.line_segment([c + d * 6.0, c + d * 8.8], Stroke::new(2.6, col));
+            }
+        }
+    }
+}
+
+fn icon_button(ui: &mut Ui, pal: &Palette, st: &Settings, icon: Icon, tip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
+    let fill = if resp.hovered() { pal.raised } else { pal.control };
+    let p = ui.painter();
+    p.rect(rect, CornerRadius::same(st.r_ctrl()), fill, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+    paint_icon(p, icon, rect.center(), pal.fg);
+    resp.on_hover_text(tip)
+}
+
+fn paint_chevron(p: &Painter, c: Pos2, open: bool, col: Color32) {
+    let pts = if open {
+        vec![c + vec2(-4.0, -2.0), c + vec2(0.0, 2.0), c + vec2(4.0, -2.0)]
+    } else {
+        vec![c + vec2(-2.0, -4.0), c + vec2(2.0, 0.0), c + vec2(-2.0, 4.0)]
+    };
+    p.add(Shape::line(pts, Stroke::new(1.8, col)));
+}
+
+fn paint_check(p: &Painter, c: Pos2, col: Color32) {
+    p.add(Shape::line(vec![c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.0), c + vec2(4.5, -3.0)], Stroke::new(2.2, col)));
+}
+
+/// One row of a sidebar list. Returns (row clicked, chevron clicked).
+#[allow(clippy::too_many_arguments)]
+fn list_row(
+    ui: &mut Ui,
+    pal: &Palette,
+    st: &Settings,
+    id: Id,
+    indent: f32,
+    chevron: Option<bool>,
+    label: &str,
+    count: Option<String>,
+    selected: bool,
+) -> (bool, bool) {
+    let h = (st.font_size * 2.4).max(30.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+    let chev_rect = Rect::from_min_size(rect.min + vec2(indent + 2.0, 0.0), vec2(24.0, h));
+    let chev = chevron.map(|_| ui.interact(chev_rect, id.with("chev"), Sense::click()));
+    let hovered = resp.hovered() || chev.as_ref().is_some_and(|c| c.hovered());
+    let p = ui.painter();
+    let fill = if selected {
+        pal.accent
+    } else if hovered {
+        pal.hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    p.rect_filled(rect, CornerRadius::same(st.r_ctrl()), fill);
+    let (col, mcol) = if selected { (Color32::WHITE, Color32::from_white_alpha(210)) } else { (pal.fg, pal.muted) };
+    if let Some(open) = chevron {
+        paint_chevron(p, chev_rect.center(), open, mcol);
+    }
+    let text_x = rect.left() + indent + if chevron.is_some() { 30.0 } else { 12.0 };
+    let font = if selected { bold(st.font_size) } else { FontId::proportional(st.font_size) };
+    p.text(pos2(text_x, rect.center().y), Align2::LEFT_CENTER, label, font, col);
+    if let Some(n) = count {
+        let f = FontId::proportional(st.font_size * 0.85);
+        if selected {
+            let g = p.layout_no_wrap(n.clone(), f.clone(), col);
+            let pill = Rect::from_center_size(
+                pos2(rect.right() - 12.0 - g.size().x / 2.0 - 4.0, rect.center().y),
+                g.size() + vec2(16.0, 4.0),
+            );
+            p.rect_filled(pill, CornerRadius::same(255), Color32::from_white_alpha(56));
+        }
+        p.text(pos2(rect.right() - 16.0, rect.center().y), Align2::RIGHT_CENTER, n, f, mcol);
+    }
+    let chev_clicked = chev.is_some_and(|c| c.clicked());
+    (resp.clicked() && !chev_clicked, chev_clicked)
+}
+
+fn thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------
@@ -147,6 +347,12 @@ pub struct MackupApp {
     session: Option<Session>,
     tab: Tab,
 
+    // Appearance
+    settings: Settings,
+    pal: Palette,
+    fonts: Vec<&'static str>,
+    settings_open: bool,
+
     // Photos
     items: Vec<Item>,
     scan: ScanState,
@@ -163,7 +369,6 @@ pub struct MackupApp {
     dirty: bool,
     thumbs: HashMap<String, Thumb>,
     frame_no: u64,
-    tile: f32,
 
     // Files
     path: Vec<Item>,
@@ -192,13 +397,21 @@ fn poll_devices() -> Result<Vec<DeviceInfo>, String> {
 
 impl MackupApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        apply_theme(&cc.egui_ctx);
+        let settings = Settings::load();
+        let pal = Palette::from(&settings);
+        settings::apply_fonts(&cc.egui_ctx, &settings.font);
+        apply_style(&cc.egui_ctx, &pal, &settings);
+        cc.egui_ctx.set_zoom_factor(settings.ui_scale);
         let mut app = MackupApp {
             devices: Vec::new(),
             device_error: None,
             last_device_poll: Instant::now(),
             session: None,
             tab: Tab::Photos,
+            settings,
+            pal,
+            fonts: settings::available_fonts(),
+            settings_open: false,
             items: Vec::new(),
             scan: ScanState::Idle,
             unreadable: Vec::new(),
@@ -214,7 +427,6 @@ impl MackupApp {
             dirty: true,
             thumbs: HashMap::new(),
             frame_no: 0,
-            tile: 140.0,
             path: vec![root_item()],
             listing: None,
             file_sel: HashMap::new(),
@@ -310,7 +522,7 @@ impl MackupApp {
             let cutoff = self.frame_no.saturating_sub(120);
             self.thumbs.retain(|_, t| !matches!(t, Thumb::Ready(_, seen) if *seen < cutoff));
         }
-        // Export finished?
+        // Thumbnails stay paused while an export runs.
         if let Some(job) = &self.job {
             s.pause_thumbs.store(!job.finished.load(Ordering::Relaxed), Ordering::Relaxed);
         }
@@ -381,183 +593,430 @@ impl MackupApp {
             format: Format::Zip,
             layout: if from_files { Layout::KeepFolders } else { Layout::Dated },
             from_files,
-            dest: self.last_dest.clone(),
+            dest: self.settings.output.clone().or_else(|| self.last_dest.clone()),
         });
     }
 
-    // ------------------------------------------------------------------ top bar
+    fn set_appearance(&mut self, ctx: &egui::Context, new: Settings, fonts: bool, scale: bool) {
+        self.settings = new;
+        self.pal = Palette::from(&self.settings);
+        if fonts {
+            settings::apply_fonts(ctx, &self.settings.font);
+        }
+        apply_style(ctx, &self.pal, &self.settings);
+        if scale {
+            ctx.set_zoom_factor(self.settings.ui_scale);
+        }
+        self.settings.save();
+    }
 
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
+    // ------------------------------------------------------------------ header
+
+    fn header(&mut self, ui: &mut Ui) {
+        let (pal, st) = (self.pal, self.settings.clone());
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Mackup").size(20.0).strong().color(ACCENT));
-            ui.add_space(12.0);
-
+            ui.set_min_height(40.0);
             let current = self.session.as_ref().map(|s| s.device.name.clone()).unwrap_or_else(|| "No device".into());
             let mut pick: Option<DeviceInfo> = None;
-            egui::ComboBox::from_id_salt("device").selected_text(current).width(200.0).show_ui(ui, |ui| {
-                for d in &self.devices {
-                    let on = self.session.as_ref().is_some_and(|s| s.device.id == d.id);
-                    if ui.selectable_label(on, &d.name).clicked() {
-                        pick = Some(d.clone());
+            egui::ComboBox::from_id_salt("device")
+                .selected_text(RichText::new(current).family(bold_family()))
+                .width(190.0)
+                .height(400.0)
+                .show_ui(ui, |ui| {
+                    for d in &self.devices {
+                        let on = self.session.as_ref().is_some_and(|s| s.device.id == d.id);
+                        if ui.selectable_label(on, &d.name).clicked() {
+                            pick = Some(d.clone());
+                        }
                     }
-                }
-            });
+                    if self.devices.is_empty() {
+                        ui.label("No devices found");
+                    }
+                });
             if let Some(d) = pick {
                 self.connect(d, ui.ctx());
             }
-            if ui.button("Refresh").clicked() {
+            if icon_button(ui, &pal, &st, Icon::Refresh, "Reconnect and rescan").clicked() {
                 self.session = None;
                 self.refresh_devices(ui.ctx());
             }
+            ui.add_space(8.0);
+            segmented(ui, &pal, &st, &[(Tab::Photos, "Photos"), (Tab::Files, "Files")], &mut self.tab, false);
 
-            ui.add_space(16.0);
-            ui.selectable_value(&mut self.tab, Tab::Photos, "Photos");
-            ui.selectable_value(&mut self.tab, Tab::Files, "Files");
-
-            let unreadable = &self.unreadable;
             ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
-                if !unreadable.is_empty() {
-                    let shown: Vec<&str> = unreadable.iter().take(15).map(String::as_str).collect();
+                if icon_button(ui, &pal, &st, Icon::Gear, "Settings").clicked() {
+                    self.settings_open = true;
+                }
+                let status = match &self.scan {
+                    ScanState::Scanning { folders } => Some((
+                        format!("Scanning · {} items in {folders} folders", thousands(self.items.len())),
+                        true,
+                    )),
+                    ScanState::Done => Some((format!("{} photos & videos", thousands(self.items.len())), false)),
+                    ScanState::Error(_) => None,
+                    ScanState::Idle => None,
+                };
+                if let ScanState::Error(_) = &self.scan {
+                    ui.label(RichText::new("Could not read device").color(pal.danger));
+                }
+                if let Some((text, spinning)) = status {
+                    Frame::new()
+                        .fill(pal.accent_soft)
+                        .corner_radius(CornerRadius::same(255))
+                        .inner_margin(Margin::symmetric(14, 8))
+                        .show(ui, |ui| {
+                            // Inside the right-to-left header, so the label goes first.
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(text).color(pal.accent_text).size(st.font_size * 0.92));
+                                if spinning {
+                                    ui.add(egui::Spinner::new().size(13.0).color(pal.accent_text));
+                                }
+                            });
+                        });
+                }
+                if !self.unreadable.is_empty() {
+                    let shown: Vec<&str> = self.unreadable.iter().take(15).map(String::as_str).collect();
                     ui.label(
-                        RichText::new(format!("{} unreadable, keep the iPhone unlocked and press Refresh", unreadable.len()))
-                            .color(Color32::from_rgb(0xB0, 0x30, 0x30)),
+                        RichText::new(format!("{} unreadable folders", self.unreadable.len()))
+                            .color(pal.danger)
+                            .size(st.font_size * 0.92),
                     )
-                    .on_hover_text(shown.join("
-"));
-                }
-                match &self.scan {
-                ScanState::Scanning { folders } => {
-                    ui.label(format!("Scanning… {} items in {folders} folders", self.items.len()));
-                    ui.spinner();
-                }
-                ScanState::Done => {
-                    ui.label(format!("{} photos & videos", self.items.len()));
-                }
-                ScanState::Error(_) => {
-                    ui.label(RichText::new("Could not read device").color(Color32::from_rgb(0xB0, 0x30, 0x30)));
-                }
-                ScanState::Idle => {}
+                    .on_hover_text(format!(
+                        "Keep the iPhone unlocked and press Refresh.\n\n{}",
+                        shown.join("\n")
+                    ));
                 }
             });
         });
     }
 
-    // ------------------------------------------------------------------ photos
+    // ------------------------------------------------------------------ sidebar
 
-    fn filters_panel(&mut self, ui: &mut egui::Ui) {
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            let mut changed = false;
-            ui.label(RichText::new("SHOW").small().strong());
-            ui.horizontal(|ui| {
-                for (k, t) in [(KindFilter::All, "All"), (KindFilter::Photos, "Photos"), (KindFilter::Videos, "Videos")] {
-                    changed |= ui.selectable_value(&mut self.kind_filter, k, t).changed();
-                }
-            });
-            ui.add_space(8.0);
-            ui.label(RichText::new("GROUP BY").small().strong());
-            ui.horizontal_wrapped(|ui| {
-                for (g, t) in [(GroupBy::None, "None"), (GroupBy::Year, "Year"), (GroupBy::Month, "Month"), (GroupBy::Day, "Day")] {
-                    changed |= ui.selectable_value(&mut self.group_by, g, t).changed();
-                }
-            });
-            ui.add_space(8.0);
-            ui.label(RichText::new("DATES").small().strong());
+    fn sidebar(&mut self, ui: &mut Ui) {
+        let (pal, st) = (self.pal, self.settings.clone());
+        ui.spacing_mut().item_spacing.y = 10.0;
+        // The logo.
+        ui.add_space(4.0);
+        ui.label(RichText::new("Mackup").font(bold(st.font_size * 1.45)).color(pal.accent_text));
+        ui.add_space(8.0);
 
-            let total: usize = self.tree.years.values().flat_map(|m| m.values()).flat_map(|d| d.values()).sum::<usize>()
-                + self.tree.undated;
-            if ui.selectable_label(self.date_filter == DateFilter::All, format!("All dates  ({total})")).clicked() {
-                self.date_filter = DateFilter::All;
-                changed = true;
-            }
+        match self.tab {
+            Tab::Photos => self.photo_filters(ui, &pal, &st),
+            Tab::Files => self.files_sidebar(ui, &pal, &st),
+        }
+    }
+
+    fn photo_filters(&mut self, ui: &mut Ui, pal: &Palette, st: &Settings) {
+        let mut changed = false;
+        section_label(ui, pal, st, "Show");
+        changed |= segmented(
+            ui,
+            pal,
+            st,
+            &[(KindFilter::All, "All"), (KindFilter::Photos, "Photos"), (KindFilter::Videos, "Videos")],
+            &mut self.kind_filter,
+            true,
+        );
+        ui.add_space(6.0);
+        section_label(ui, pal, st, "Group by");
+        changed |= segmented(
+            ui,
+            pal,
+            st,
+            &[(GroupBy::None, "None"), (GroupBy::Year, "Year"), (GroupBy::Month, "Month"), (GroupBy::Day, "Day")],
+            &mut self.group_by,
+            true,
+        );
+        ui.add_space(6.0);
+        section_label(ui, pal, st, "Dates");
+
+        // Reserve room for the pinned sections below the date list.
+        let bottom_h = 64.0 + st.font_size * 2.0 + 110.0;
+        let total: usize = self.tree.years.values().flat_map(|m| m.values()).flat_map(|d| d.values()).sum::<usize>()
+            + self.tree.undated;
+        let (row, _) = list_row(
+            ui,
+            pal,
+            st,
+            Id::unique("all-dates"),
+            0.0,
+            None,
+            "All dates",
+            Some(thousands(total)),
+            self.date_filter == DateFilter::All,
+        );
+        if row {
+            self.date_filter = DateFilter::All;
+            changed = true;
+        }
+        let list_h = (ui.available_height() - bottom_h).max(60.0);
+        ScrollArea::vertical().id_salt("dates").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
             let years: Vec<i32> = self.tree.years.keys().rev().copied().collect();
             for y in years {
                 let months = self.tree.years[&y].clone();
                 let ycount: usize = months.values().flat_map(|d| d.values()).sum();
                 let yopen = self.expanded_years.contains(&y);
-                ui.horizontal(|ui| {
-                    if ui.small_button(if yopen { "-" } else { "+" }).clicked() {
-                        toggle(&mut self.expanded_years, y);
-                    }
-                    let key = DateKey { year: Some(y), month: None, day: None };
-                    if ui.selectable_label(self.date_filter == DateFilter::On(key), format!("{y}  ({ycount})")).clicked() {
-                        self.date_filter = DateFilter::On(key);
-                        changed = true;
-                    }
-                });
+                let key = DateKey { year: Some(y), month: None, day: None };
+                let (row, chev) = list_row(
+                    ui,
+                    pal,
+                    st,
+                    Id::unique(("year", y)),
+                    0.0,
+                    Some(yopen),
+                    &y.to_string(),
+                    Some(thousands(ycount)),
+                    self.date_filter == DateFilter::On(key),
+                );
+                if chev {
+                    toggle(&mut self.expanded_years, y);
+                }
+                if row {
+                    self.date_filter = DateFilter::On(key);
+                    changed = true;
+                }
                 if !yopen {
                     continue;
                 }
                 for (m, days) in months.iter().rev() {
                     let mcount: usize = days.values().sum();
                     let mopen = self.expanded_months.contains(&(y, *m));
-                    ui.horizontal(|ui| {
-                        ui.add_space(18.0);
-                        if ui.small_button(if mopen { "-" } else { "+" }).clicked() {
-                            toggle(&mut self.expanded_months, (y, *m));
-                        }
-                        let key = DateKey { year: Some(y), month: Some(*m), day: None };
-                        let label = format!("{}  ({mcount})", crate::model::month_name(*m));
-                        if ui.selectable_label(self.date_filter == DateFilter::On(key), label).clicked() {
-                            self.date_filter = DateFilter::On(key);
-                            changed = true;
-                        }
-                    });
+                    let key = DateKey { year: Some(y), month: Some(*m), day: None };
+                    let (row, chev) = list_row(
+                        ui,
+                        pal,
+                        st,
+                        Id::unique(("month", y, *m)),
+                        16.0,
+                        Some(mopen),
+                        crate::model::month_name(*m),
+                        Some(thousands(mcount)),
+                        self.date_filter == DateFilter::On(key),
+                    );
+                    if chev {
+                        toggle(&mut self.expanded_months, (y, *m));
+                    }
+                    if row {
+                        self.date_filter = DateFilter::On(key);
+                        changed = true;
+                    }
                     if !mopen {
                         continue;
                     }
                     for (d, n) in days.iter().rev() {
-                        ui.horizontal(|ui| {
-                            ui.add_space(52.0);
-                            let key = DateKey { year: Some(y), month: Some(*m), day: Some(*d) };
-                            if ui.selectable_label(self.date_filter == DateFilter::On(key), format!("{d}  ({n})")).clicked() {
-                                self.date_filter = DateFilter::On(key);
-                                changed = true;
-                            }
-                        });
+                        let key = DateKey { year: Some(y), month: Some(*m), day: Some(*d) };
+                        let (row, _) = list_row(
+                            ui,
+                            pal,
+                            st,
+                            Id::unique(("day", y, *m, *d)),
+                            40.0,
+                            None,
+                            &format!("{d} {}", crate::model::month_name(*m)),
+                            Some(thousands(*n)),
+                            self.date_filter == DateFilter::On(key),
+                        );
+                        if row {
+                            self.date_filter = DateFilter::On(key);
+                            changed = true;
+                        }
                     }
                 }
             }
-            if self.tree.undated > 0
-                && ui
-                    .selectable_label(self.date_filter == DateFilter::Undated, format!("Unknown date  ({})", self.tree.undated))
-                    .clicked()
-            {
-                self.date_filter = DateFilter::Undated;
-                changed = true;
-            }
-
-            ui.add_space(12.0);
-            ui.label(RichText::new("SELECTION").small().strong());
-            ui.horizontal(|ui| {
-                if ui.button("Select shown").clicked() {
-                    for &i in &self.view.order {
-                        self.selected.insert(self.items[i].id.clone());
-                    }
+            if self.tree.undated > 0 {
+                let (row, _) = list_row(
+                    ui,
+                    pal,
+                    st,
+                    Id::unique("undated"),
+                    0.0,
+                    None,
+                    "Unknown date",
+                    Some(thousands(self.tree.undated)),
+                    self.date_filter == DateFilter::Undated,
+                );
+                if row {
+                    self.date_filter = DateFilter::Undated;
+                    changed = true;
                 }
-                if ui.button("Clear").clicked() {
-                    self.selected.clear();
-                }
-            });
-            ui.add_space(12.0);
-            ui.label(RichText::new("TILE SIZE").small().strong());
-            ui.add(egui::Slider::new(&mut self.tile, 90.0..=260.0).show_value(false).trailing_fill(true));
-            if changed {
-                self.dirty = true;
-                self.anchor = None;
             }
         });
+
+        // Pinned to the bottom: selection and tile size.
+        ui.add_space((ui.available_height() - bottom_h + 16.0).max(0.0));
+        section_label(ui, pal, st, "Selection");
+        let w = ui.available_width();
+        if ui
+            .add_enabled(!self.selected.is_empty(), soft_button(pal, st, "Clear selection").min_size(vec2(w, 38.0)))
+            .clicked()
+        {
+            self.selected.clear();
+        }
+        ui.add_space(4.0);
+        let sep_y = ui.cursor().top();
+        ui.painter().hline(ui.max_rect().x_range(), sep_y, Stroke::new(1.0, pal.border));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            section_label(ui, pal, st, "Tile size");
+            ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(format!("{} px", self.settings.tile as u32)).color(pal.muted).size(st.font_size * 0.85));
+            });
+        });
+        ui.spacing_mut().slider_width = ui.available_width() - 12.0;
+        let resp = ui.add(egui::Slider::new(&mut self.settings.tile, 100.0..=260.0).step_by(10.0).show_value(false).trailing_fill(true));
+        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+            self.settings.save();
+        }
+
+        if changed {
+            self.dirty = true;
+            self.anchor = None;
+        }
     }
 
-    fn photo_grid(&mut self, ui: &mut egui::Ui) {
-        const GAP: f32 = 8.0;
-        const HEADER_H: f32 = 40.0;
-        const LABEL_H: f32 = 18.0;
-        let width = ui.available_width() - 12.0;
+    fn files_sidebar(&mut self, ui: &mut Ui, pal: &Palette, st: &Settings) {
+        section_label(ui, pal, st, "Location");
+        let mut nav: Option<usize> = None;
+        ScrollArea::vertical().id_salt("loc").max_height((ui.available_height() - 140.0).max(60.0)).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (i, p) in self.path.iter().enumerate() {
+                let name = if i == 0 {
+                    self.session.as_ref().map(|s| s.device.name.as_str()).unwrap_or("Device")
+                } else {
+                    p.name.as_str()
+                };
+                let (row, _) = list_row(
+                    ui,
+                    pal,
+                    st,
+                    Id::unique(("loc", i)),
+                    (i as f32 * 14.0).min(120.0),
+                    None,
+                    name,
+                    None,
+                    i + 1 == self.path.len(),
+                );
+                if row {
+                    nav = Some(i);
+                }
+            }
+        });
+        if let Some(i) = nav {
+            self.path.truncate(i + 1);
+            self.request_listing();
+        }
+        ui.add_space((ui.available_height() - 90.0).max(0.0));
+        section_label(ui, pal, st, "Selection");
+        ui.label(RichText::new(format!("{} files/folders selected", self.file_sel.len())).color(pal.muted));
+        let w = ui.available_width();
+        if ui
+            .add_enabled(!self.file_sel.is_empty(), soft_button(pal, st, "Clear selection").min_size(vec2(w, 38.0)))
+            .clicked()
+        {
+            self.file_sel.clear();
+        }
+    }
+
+    // ------------------------------------------------------------------ photos
+
+    fn view_title(&self) -> String {
+        match self.date_filter {
+            DateFilter::All => match self.kind_filter {
+                KindFilter::All => "All photos & videos".into(),
+                KindFilter::Photos => "All photos".into(),
+                KindFilter::Videos => "All videos".into(),
+            },
+            DateFilter::On(k) => k.label(false),
+            DateFilter::Undated => "Unknown date".into(),
+        }
+    }
+
+    fn photos_main(&mut self, ui: &mut Ui) {
+        let (pal, st) = (self.pal, self.settings.clone());
+        // Title row.
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(self.view_title()).font(bold(st.font_size * 1.7)));
+            Frame::new()
+                .fill(pal.well)
+                .corner_radius(CornerRadius::same(255))
+                .inner_margin(Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("{} items · {}", thousands(self.view.order.len()), human_size(self.view.bytes)))
+                            .color(pal.muted)
+                            .size(st.font_size * 0.92),
+                    );
+                });
+            ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
+                ui.add_space(12.0);
+                let mut detailed = self.settings.detailed;
+                if segmented(ui, &pal, &st, &[(true, "Detailed"), (false, "Compact")], &mut detailed, false) {
+                    self.settings.detailed = detailed;
+                    self.settings.save();
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        if self.session.as_ref().is_some_and(|s| s.transfer_stuck.load(Ordering::Relaxed)) {
+            Frame::new()
+                .fill(pal.danger)
+                .corner_radius(CornerRadius::same(st.r_ctrl()))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width() - 12.0);
+                    ui.label(
+                        RichText::new(
+                            "The iPhone is listing photos but not sending any data. Unplug it, plug it back in, unlock it, then press Refresh.",
+                        )
+                        .color(Color32::WHITE)
+                        .family(bold_family()),
+                    );
+                });
+            ui.add_space(8.0);
+        }
+        if self.session.is_none() {
+            self.empty_state(ui);
+            return;
+        }
+        if let ScanState::Error(e) = &self.scan {
+            ui.label(RichText::new(format!("Could not read the device: {e}")).family(bold_family()));
+            ui.label("Unlock the iPhone, tap “Trust”, then press Refresh.");
+            return;
+        }
+        if self.items.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(80.0);
+                if matches!(self.scan, ScanState::Done) {
+                    ui.label("No photos found. Make sure the iPhone is unlocked and trusts this computer, then press Refresh.");
+                } else {
+                    ui.add(egui::Spinner::new().size(22.0).color(pal.accent_text));
+                    ui.label("Reading your photo library… (keep the iPhone unlocked)");
+                }
+            });
+            return;
+        }
+        self.photo_grid(ui);
+    }
+
+    fn photo_grid(&mut self, ui: &mut Ui) {
+        let (pal, st) = (self.pal, self.settings.clone());
+        let detailed = st.detailed;
+        let gap: f32 = if detailed { 12.0 } else { 8.0 };
+        let pad: f32 = if detailed { 6.0 } else { 4.0 };
+        let fs = st.font_size;
+        let label_h = if detailed { fs * 0.9 + fs * 0.8 + 16.0 } else { pad };
+        let header_h = fs * 1.3 + 30.0;
+        let right_pad = 12.0;
+        let width = ui.available_width() - right_pad;
         // Fit as many columns of the preferred size as possible, then stretch to fill.
-        let cols = ((width + GAP) / (self.tile + GAP)).floor().max(1.0) as usize;
-        let tile = ((width - GAP * (cols as f32 - 1.0)) / cols as f32).floor();
-        let cell_w = tile + GAP;
-        let cell_h = tile + LABEL_H + GAP;
+        let cols = ((width + gap) / (st.tile + gap)).floor().max(1.0) as usize;
+        let tile = ((width - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let thumb = tile - 2.0 * pad;
+        let card_h = pad + thumb + label_h;
+        let cell_w = tile + gap;
+        let cell_h = card_h + gap;
 
         // Layout rows: (y, height, Header(group) | Tiles(start..end in order)).
         enum Row {
@@ -566,11 +1025,11 @@ impl MackupApp {
         }
         let show_headers = self.group_by != GroupBy::None;
         let mut rows: Vec<(f32, f32, Row)> = Vec::new();
-        let mut y = 0.0;
+        let mut y = 4.0;
         for (gi, (_, range)) in self.view.groups.iter().enumerate() {
             if show_headers {
-                rows.push((y, HEADER_H, Row::Header(gi)));
-                y += HEADER_H;
+                rows.push((y, header_h, Row::Header(gi)));
+                y += header_h;
             }
             let mut s = range.start;
             while s < range.end {
@@ -580,14 +1039,14 @@ impl MackupApp {
                 s = e;
             }
         }
-        let total_h = y + 8.0;
+        let total_h = y + 16.0;
 
         let mut clicked: Option<(usize, egui::Modifiers)> = None;
         let mut group_toggle: Option<usize> = None;
         let mut requests: Vec<(String, String)> = Vec::new();
         let frame_no = self.frame_no;
 
-        ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, vp| {
+        ScrollArea::vertical().id_salt("grid").auto_shrink(false).show_viewport(ui, |ui, vp| {
             ui.set_height(total_h);
             ui.set_width(width);
             let origin = ui.max_rect().min;
@@ -602,18 +1061,20 @@ impl MackupApp {
                         let rect = Rect::from_min_size(origin + vec2(0.0, *ry), vec2(width, *rh));
                         let bytes: u64 = self.view.order[range.clone()].iter().map(|&i| self.items[i].size).sum();
                         let p = ui.painter();
+                        let g = p.layout_no_wrap(label.clone(), bold(fs * 1.3), pal.fg);
+                        let tw = g.size().x;
+                        p.galley(pos2(rect.left(), rect.center().y - g.size().y / 2.0), g, pal.fg);
                         p.text(
-                            rect.left_center() + vec2(2.0, 4.0),
+                            pos2(rect.left() + tw + 12.0, rect.center().y),
                             Align2::LEFT_CENTER,
-                            label,
-                            FontId::proportional(17.0),
-                            FG,
+                            format!("{} items · {}", thousands(range.len()), human_size(bytes)),
+                            FontId::proportional(fs * 0.88),
+                            pal.muted,
                         );
                         let all_sel = self.view.order[range.clone()].iter().all(|&i| self.selected.contains(&self.items[i].id));
-                        let btn = Rect::from_min_size(rect.right_center() + vec2(-110.0, -10.0), vec2(110.0, 24.0));
-                        let info = Rect::from_min_size(rect.right_center() + vec2(-330.0, -10.0), vec2(210.0, 24.0));
-                        ui.put(info, egui::Label::new(RichText::new(format!("{} · {}", range.len(), human_size(bytes))).small()));
-                        if ui.put(btn, Button::new(if all_sel { "Deselect" } else { "Select group" })).clicked() {
+                        let btn = Rect::from_min_size(rect.right_center() + vec2(-130.0, -17.0), vec2(130.0, 34.0));
+                        let b = soft_button(&pal, &st, if all_sel { "Deselect group" } else { "Select group" }).min_size(vec2(130.0, 34.0));
+                        if ui.put(btn, b).clicked() {
                             group_toggle = Some(*gi);
                         }
                     }
@@ -621,56 +1082,80 @@ impl MackupApp {
                         for (col, pos) in (*s..*e).enumerate() {
                             let idx = self.view.order[pos];
                             let item = &self.items[idx];
-                            let rect = Rect::from_min_size(
-                                origin + vec2(col as f32 * cell_w, *ry),
-                                vec2(tile, tile + LABEL_H),
-                            );
+                            let rect = Rect::from_min_size(origin + vec2(col as f32 * cell_w, *ry), vec2(tile, card_h));
                             let resp = ui.interact(rect, Id::unique(("tile", &item.id)), Sense::click());
                             let selected = self.selected.contains(&item.id);
-                            let fill = if selected {
-                                ACCENT
-                            } else if resp.hovered() {
-                                layer(3)
-                            } else {
-                                layer(2)
-                            };
                             let p = ui.painter();
-                            p.rect_filled(rect, CornerRadius::same(6), fill);
-                            let img_area = Rect::from_min_size(rect.min + vec2(5.0, 5.0), vec2(tile - 10.0, tile - 10.0));
+                            let (fill, stroke) = if selected {
+                                (pal.accent_soft, Stroke::new(2.0, pal.accent))
+                            } else if resp.hovered() {
+                                (pal.raised, Stroke::new(1.0, pal.border))
+                            } else {
+                                (pal.tile, Stroke::new(1.0, pal.border))
+                            };
+                            p.rect(rect, CornerRadius::same(st.r_tile()), fill, stroke, StrokeKind::Inside);
+                            let img_area = Rect::from_min_size(rect.min + vec2(pad, pad), vec2(thumb, thumb));
+                            let tr = CornerRadius::same(st.r_thumb());
 
                             match self.thumbs.get_mut(&item.id) {
                                 Some(Thumb::Ready(tex, seen)) => {
                                     *seen = frame_no;
+                                    // Fill the square (cover), cropping the long side.
                                     let sz = tex.resolution_vec2();
-                                    let scale = (img_area.width() / sz.x).min(img_area.height() / sz.y);
-                                    let r = Rect::from_center_size(img_area.center(), sz * scale);
-                                    p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                                    let side = sz.x.min(sz.y);
+                                    let (ux, uy) = ((sz.x - side) / 2.0 / sz.x, (sz.y - side) / 2.0 / sz.y);
+                                    egui::Image::from_texture((tex.id(), sz))
+                                        .uv(Rect::from_min_max(pos2(ux, uy), pos2(1.0 - ux, 1.0 - uy)))
+                                        .corner_radius(tr)
+                                        .paint_at(ui, img_area);
                                 }
-                                Some(Thumb::Requested) => placeholder(p, img_area, &item.name, false),
-                                Some(Thumb::Failed) => placeholder(p, img_area, &item.name, true),
+                                Some(Thumb::Requested) => placeholder(p, &pal, img_area, tr, &item.name, false),
+                                Some(Thumb::Failed) => placeholder(p, &pal, img_area, tr, &item.name, true),
                                 None => {
-                                    placeholder(p, img_area, &item.name, false);
+                                    placeholder(p, &pal, img_area, tr, &item.name, false);
                                     requests.push((item.id.clone(), item.name.clone()));
                                 }
                             }
+                            let p = ui.painter();
                             if item.kind == Kind::Video {
-                                let b = Rect::from_min_size(img_area.min + vec2(4.0, 4.0), vec2(42.0, 16.0));
-                                p.rect_filled(b, CornerRadius::same(3), ACCENT);
-                                p.text(b.center(), Align2::CENTER_CENTER, "VIDEO", FontId::proportional(10.0), Color32::WHITE);
+                                let b = Rect::from_min_size(img_area.min + vec2(8.0, 8.0), vec2(58.0, 20.0));
+                                p.rect_filled(b, CornerRadius::same(255), Color32::from_black_alpha(150));
+                                let c = b.left_center() + vec2(12.0, 0.0);
+                                p.add(Shape::convex_polygon(
+                                    vec![c + vec2(-3.0, -4.5), c + vec2(4.5, 0.0), c + vec2(-3.0, 4.5)],
+                                    Color32::WHITE,
+                                    Stroke::NONE,
+                                ));
+                                p.text(b.left_center() + vec2(21.0, 0.0), Align2::LEFT_CENTER, "VIDEO", bold(10.0), Color32::WHITE);
                             }
+                            // Selection check, top right.
+                            let c = Pos2::new(img_area.right() - 16.0, img_area.top() + 16.0);
                             if selected {
-                                let c = Pos2::new(img_area.right() - 12.0, img_area.top() + 12.0);
-                                p.circle_filled(c, 10.0, ACCENT);
-                                p.text(c, Align2::CENTER_CENTER, "✔", FontId::proportional(12.0), Color32::WHITE);
+                                p.circle(c, 11.0, pal.accent, Stroke::new(2.0, Color32::WHITE));
+                                paint_check(p, c, Color32::WHITE);
+                            } else if resp.hovered() {
+                                p.circle(c, 11.0, Color32::from_black_alpha(110), Stroke::new(1.5, Color32::from_white_alpha(170)));
                             }
-                            let text_col = if selected { Color32::WHITE } else { FG };
-                            p.text(
-                                pos2(rect.left() + 6.0, rect.bottom() - 11.0),
-                                Align2::LEFT_CENTER,
-                                elide(&item.name, ((tile - 12.0) / 6.2) as usize),
-                                FontId::proportional(11.0),
-                                text_col,
-                            );
+                            if detailed {
+                                let max_chars = ((tile - 2.0 * pad - 8.0) / (fs * 0.48)) as usize;
+                                let ty = img_area.bottom() + 8.0;
+                                p.text(
+                                    pos2(rect.left() + pad + 4.0, ty),
+                                    Align2::LEFT_TOP,
+                                    elide(&item.name, max_chars),
+                                    FontId::proportional(fs * 0.9),
+                                    pal.fg,
+                                );
+                                let ext = item.name.rsplit_once('.').map(|(_, e)| e.to_uppercase()).unwrap_or_default();
+                                let date = item.date.map(|d| d.format("%d %b %Y").to_string()).unwrap_or_else(|| "Unknown date".into());
+                                p.text(
+                                    pos2(rect.left() + pad + 4.0, ty + fs * 0.9 + 4.0),
+                                    Align2::LEFT_TOP,
+                                    elide(&format!("{} · {ext} · {date}", human_size(item.size)), max_chars + 2),
+                                    FontId::proportional(fs * 0.8),
+                                    pal.muted,
+                                );
+                            }
                             let resp = resp.on_hover_text(format!(
                                 "{}\n{}\n{}",
                                 item.name,
@@ -725,44 +1210,55 @@ impl MackupApp {
 
     // ------------------------------------------------------------------ files
 
-    fn files_view(&mut self, ui: &mut egui::Ui) {
-        // Breadcrumb bar (depth 1).
+    fn files_main(&mut self, ui: &mut Ui) {
+        let (pal, st) = (self.pal, self.settings.clone());
+        // Title + breadcrumb.
         let mut nav: Option<usize> = None;
-        Frame::new().fill(layer(1)).corner_radius(CornerRadius::same(6)).inner_margin(Margin::same(6)).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(self.path.len() > 1, Button::new("Up")).clicked() {
+        ui.horizontal(|ui| {
+            let title = self.path.last().map(|p| p.name.clone()).filter(|_| self.path.len() > 1).unwrap_or_else(|| "Files".into());
+            ui.label(RichText::new(title).font(bold(st.font_size * 1.7)));
+            ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
+                ui.add_space(12.0);
+                if ui.add(soft_button(&pal, &st, "Reload")).clicked() {
+                    nav = Some(self.path.len() - 1);
+                }
+                if ui.add_enabled(self.path.len() > 1, soft_button(&pal, &st, "Up")).clicked() {
                     nav = Some(self.path.len() - 2);
                 }
-                for (i, p) in self.path.iter().enumerate() {
-                    if i > 0 {
-                        ui.label("›");
-                    }
-                    let name = if i == 0 {
-                        self.session.as_ref().map(|s| s.device.name.as_str()).unwrap_or("Device")
-                    } else {
-                        p.name.as_str()
-                    };
-                    if ui.selectable_label(i + 1 == self.path.len(), name).clicked() {
-                        nav = Some(i);
-                    }
-                }
-                ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Reload").clicked() {
-                        nav = Some(self.path.len() - 1);
-                    }
-                });
             });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (i, p) in self.path.iter().enumerate() {
+                if i > 0 {
+                    ui.label(RichText::new("›").color(pal.faint));
+                }
+                let name = if i == 0 {
+                    self.session.as_ref().map(|s| s.device.name.as_str()).unwrap_or("Device")
+                } else {
+                    p.name.as_str()
+                };
+                let last = i + 1 == self.path.len();
+                let text = RichText::new(name).color(if last { pal.fg } else { pal.muted });
+                if ui.add(Button::new(text).frame(false)).clicked() {
+                    nav = Some(i);
+                }
+            }
         });
         if let Some(i) = nav {
             self.path.truncate(i + 1);
             self.request_listing();
         }
         ui.add_space(6.0);
+        if self.session.is_none() {
+            self.empty_state(ui);
+            return;
+        }
 
         let items = match &self.listing {
             None => {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    ui.add(egui::Spinner::new().color(pal.accent_text));
                     ui.label("Loading…");
                 });
                 return;
@@ -778,6 +1274,11 @@ impl MackupApp {
             Some(Ok(items)) => items.clone(),
         };
 
+        let fs = st.font_size;
+        let right = 12.0;
+        // Checkbox + four columns, with the item spacing between them.
+        let spacing = ui.spacing().item_spacing.x * 4.0 + ui.spacing().interact_size.y;
+        let name_w = (ui.available_width() - spacing - 80.0 - 110.0 - 150.0 - right - 8.0).max(80.0);
         // Header row.
         ui.horizontal(|ui| {
             let all = items.iter().all(|i| self.file_sel.contains_key(&i.id));
@@ -791,45 +1292,49 @@ impl MackupApp {
                     }
                 }
             }
-            ui.add_sized([60.0, 18.0], egui::Label::new(RichText::new("TYPE").small().strong()));
-            ui.add_sized([ui.available_width() - 260.0, 18.0], egui::Label::new(RichText::new("NAME").small().strong()));
-            ui.add_sized([100.0, 18.0], egui::Label::new(RichText::new("SIZE").small().strong()));
-            ui.add_sized([140.0, 18.0], egui::Label::new(RichText::new("DATE").small().strong()));
+            let nw = name_w;
+            for (t, w) in [("TYPE", 80.0), ("NAME", nw), ("SIZE", 110.0), ("DATE", 150.0)] {
+                cell(ui, [w, 18.0], egui::Label::new(RichText::new(t).font(bold(fs * 0.8)).color(pal.muted)));
+            }
         });
 
         let mut open: Option<Item> = None;
-        ScrollArea::vertical().auto_shrink(false).show_rows(ui, 28.0, items.len(), |ui, range| {
+        let row_h = (fs * 2.3).max(30.0);
+        ScrollArea::vertical().id_salt("files").auto_shrink(false).show_rows(ui, row_h, items.len(), |ui, range| {
             for it in &items[range] {
-                ui.horizontal(|ui| {
-                    ui.set_height(24.0);
-                    let mut on = self.file_sel.contains_key(&it.id);
-                    if ui.checkbox(&mut on, "").changed() {
-                        if on {
-                            self.file_sel.insert(it.id.clone(), it.clone());
-                        } else {
-                            self.file_sel.remove(&it.id);
-                        }
-                    }
-                    let (tag, col) = match it.kind {
-                        Kind::Folder => ("FOLDER", ACCENT),
-                        Kind::Image => ("IMAGE", FG),
-                        Kind::Video => ("VIDEO", FG),
-                        Kind::File => ("FILE", FG),
-                    };
-                    ui.add_sized([60.0, 20.0], egui::Label::new(RichText::new(tag).small().color(col)));
-                    let w = ui.available_width() - 260.0;
-                    if it.kind == Kind::Folder {
-                        if ui.add_sized([w, 20.0], Button::new(RichText::new(&it.name).strong()).frame(false)).clicked() {
-                            open = Some(it.clone());
-                        }
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width() - right, row_h), Sense::hover());
+                if ui.rect_contains_pointer(rect) {
+                    ui.painter().rect_filled(rect, CornerRadius::same(st.r_ctrl()), pal.hover);
+                }
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(ELayout::left_to_right(Align::Center)));
+                let ui = &mut child;
+                let mut on = self.file_sel.contains_key(&it.id);
+                if ui.checkbox(&mut on, "").changed() {
+                    if on {
+                        self.file_sel.insert(it.id.clone(), it.clone());
                     } else {
-                        ui.add_sized([w, 20.0], egui::Label::new(&it.name).truncate());
+                        self.file_sel.remove(&it.id);
                     }
-                    let size = if it.kind == Kind::Folder { String::new() } else { human_size(it.size) };
-                    ui.add_sized([100.0, 20.0], egui::Label::new(size));
-                    let date = it.date.map(|d| d.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
-                    ui.add_sized([140.0, 20.0], egui::Label::new(date));
-                });
+                }
+                let (tag, col) = match it.kind {
+                    Kind::Folder => ("FOLDER", pal.accent_text),
+                    Kind::Image => ("IMAGE", pal.muted),
+                    Kind::Video => ("VIDEO", pal.muted),
+                    Kind::File => ("FILE", pal.muted),
+                };
+                cell(ui, [80.0, row_h], egui::Label::new(RichText::new(tag).font(bold(fs * 0.8)).color(col)));
+                let w = name_w;
+                if it.kind == Kind::Folder {
+                    if cell(ui, [w, row_h], Button::new(RichText::new(&it.name).family(bold_family())).frame(false)).clicked() {
+                        open = Some(it.clone());
+                    }
+                } else {
+                    cell(ui, [w, row_h], egui::Label::new(&it.name).truncate());
+                }
+                let size = if it.kind == Kind::Folder { String::new() } else { human_size(it.size) };
+                cell(ui, [110.0, row_h], egui::Label::new(RichText::new(size).color(pal.muted)));
+                let date = it.date.map(|d| d.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+                cell(ui, [150.0, row_h], egui::Label::new(RichText::new(date).color(pal.muted)));
             }
         });
         if let Some(it) = open {
@@ -838,55 +1343,59 @@ impl MackupApp {
         }
     }
 
-    // ------------------------------------------------------------------ bottom bar
+    // ------------------------------------------------------------------ footer
 
-    fn bottom_bar(&mut self, ui: &mut egui::Ui) {
+    fn footer(&mut self, ui: &mut Ui) {
+        let (pal, st) = (self.pal, self.settings.clone());
         if let Some(job) = self.job.clone() {
             self.job_status(ui, &job);
             return;
         }
-        ui.horizontal(|ui| match self.tab {
-            Tab::Photos => {
-                let sel_bytes: u64 = self.items.iter().filter(|i| self.selected.contains(&i.id)).map(|i| i.size).sum();
-                ui.label(format!(
-                    "{} shown · {}    |    {} selected · {}",
-                    self.view.order.len(),
-                    human_size(self.view.bytes),
-                    self.selected.len(),
-                    human_size(sel_bytes)
-                ));
-                ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
-                    let can = self.session.is_some() && !self.items.is_empty();
-                    if ui.add_enabled(can, accent_button("Back up all…")).clicked() {
-                        let all = self.items.clone();
-                        self.open_export(&format!("Back up all {} items", all.len()), all, false);
-                    }
-                    if ui.add_enabled(!self.selected.is_empty(), Button::new("Export selected…")).clicked() {
-                        let sel = self.selected_items();
-                        self.open_export(&format!("Export {} selected items", sel.len()), sel, false);
-                    }
-                    if ui.add_enabled(!self.view.order.is_empty(), Button::new("Export shown…")).clicked() {
-                        let shown: Vec<Item> = self.view.order.iter().map(|&i| self.items[i].clone()).collect();
-                        self.open_export(&format!("Export {} shown items", shown.len()), shown, false);
-                    }
-                });
-            }
-            Tab::Files => {
-                ui.label(format!("{} selected", self.file_sel.len()));
-                ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
-                    if ui.add_enabled(!self.file_sel.is_empty(), accent_button("Export selected…")).clicked() {
-                        let sel: Vec<Item> = self.file_sel.values().cloned().collect();
-                        self.open_export(&format!("Export {} selected files/folders", sel.len()), sel, true);
-                    }
-                    if ui.add_enabled(!self.file_sel.is_empty(), Button::new("Clear")).clicked() {
-                        self.file_sel.clear();
-                    }
-                });
+        ui.horizontal(|ui| {
+            ui.set_min_height(40.0);
+            let divider = |ui: &mut Ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(9.0, 18.0), Sense::hover());
+                ui.painter().vline(r.center().x, r.y_range(), Stroke::new(1.0, pal.border));
+            };
+            match self.tab {
+                Tab::Photos => {
+                    let sel_bytes: u64 = self.items.iter().filter(|i| self.selected.contains(&i.id)).map(|i| i.size).sum();
+                    ui.label(RichText::new(format!("{} shown", thousands(self.view.order.len()))).family(bold_family()));
+                    ui.label(RichText::new(human_size(self.view.bytes)).color(pal.muted));
+                    divider(ui);
+                    let n = self.selected.len();
+                    let col = if n > 0 { pal.accent_text } else { pal.fg };
+                    ui.label(RichText::new(format!("{} selected", thousands(n))).family(bold_family()).color(col));
+                    ui.label(RichText::new(human_size(sel_bytes)).color(pal.muted));
+                    ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
+                        let can = self.session.is_some() && !self.items.is_empty();
+                        if ui.add_enabled(can, accent_button(&pal, &st, "Back up all…")).clicked() {
+                            let all = self.items.clone();
+                            self.open_export(&format!("Back up all {} items", thousands(all.len())), all, false);
+                        }
+                        if ui.add_enabled(n > 0, soft_button(&pal, &st, "Export selected…").min_size(vec2(0.0, 40.0))).clicked() {
+                            let sel = self.selected_items();
+                            self.open_export(&format!("Export {} selected items", thousands(sel.len())), sel, false);
+                        }
+                    });
+                }
+                Tab::Files => {
+                    let n = self.file_sel.len();
+                    let col = if n > 0 { pal.accent_text } else { pal.fg };
+                    ui.label(RichText::new(format!("{n} selected")).family(bold_family()).color(col));
+                    ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
+                        if ui.add_enabled(n > 0, accent_button(&pal, &st, "Export selected…")).clicked() {
+                            let sel: Vec<Item> = self.file_sel.values().cloned().collect();
+                            self.open_export(&format!("Export {} selected files/folders", sel.len()), sel, true);
+                        }
+                    });
+                }
             }
         });
     }
 
-    fn job_status(&mut self, ui: &mut egui::Ui, job: &Arc<Progress>) {
+    fn job_status(&mut self, ui: &mut Ui, job: &Arc<Progress>) {
+        let (pal, st) = (self.pal, self.settings.clone());
         let total = job.total_bytes.load(Ordering::Relaxed).max(1);
         let done_b = job.done_bytes.load(Ordering::Relaxed).min(total);
         let files = job.total_files.load(Ordering::Relaxed);
@@ -900,31 +1409,26 @@ impl MackupApp {
             let outcome = job.outcome.lock().unwrap();
             let o = outcome.as_ref();
             ui.horizontal(|ui| {
+                ui.set_min_height(40.0);
                 let (msg, col) = match o {
-                    Some(o) if o.fatal.is_some() => (format!("Export failed: {}", o.fatal.as_deref().unwrap_or("")), Color32::from_rgb(0xB0, 0x30, 0x30)),
-                    Some(o) if o.cancelled => ("Export cancelled. Everything copied so far was saved.".to_string(), FG),
+                    Some(o) if o.fatal.is_some() => {
+                        (format!("Export failed: {}", o.fatal.as_deref().unwrap_or("")), pal.danger)
+                    }
+                    Some(o) if o.cancelled => ("Export cancelled. Everything copied so far was saved.".to_string(), pal.fg),
                     _ => (
                         format!(
-                            "Done: {done} copied, {skipped} already backed up, {failed} failed, {} in {:.0}s ({}/s)",
+                            "Done: {done} copied, {skipped} already backed up, {failed} failed · {} in {:.0}s ({}/s)",
                             human_size(done_b),
                             secs,
                             human_size(speed as u64)
                         ),
-                        FG,
+                        if failed > 0 { pal.danger } else { pal.fg },
                     ),
                 };
-                ui.label(RichText::new(msg).color(col));
+                ui.label(RichText::new(msg).color(col).family(bold_family()));
                 ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Dismiss").clicked() {
-                        self.job = None;
-                    }
                     if let Some(o) = o {
-                        if let Some(log) = &o.log_file {
-                            if ui.button("Open error log").clicked() {
-                                let _ = std::process::Command::new("notepad").arg(log).spawn();
-                            }
-                        }
-                        if ui.add(accent_button("Show in Explorer")).clicked() {
+                        if ui.add(accent_button(&pal, &st, "Show in Explorer")).clicked() {
                             let arg = if o.output.is_file() {
                                 format!("/select,{}", o.output.display())
                             } else {
@@ -932,6 +1436,14 @@ impl MackupApp {
                             };
                             let _ = std::process::Command::new("explorer").arg(arg).spawn();
                         }
+                        if let Some(log) = &o.log_file {
+                            if ui.add(soft_button(&pal, &st, "Open error log").min_size(vec2(0.0, 40.0))).clicked() {
+                                let _ = std::process::Command::new("notepad").arg(log).spawn();
+                            }
+                        }
+                    }
+                    if ui.add(soft_button(&pal, &st, "Dismiss").min_size(vec2(0.0, 40.0))).clicked() {
+                        self.job = None;
                     }
                 });
             });
@@ -943,70 +1455,86 @@ impl MackupApp {
         ui.horizontal(|ui| {
             ui.add(
                 egui::ProgressBar::new(frac)
-                    .fill(ACCENT)
+                    .fill(pal.accent)
+                    .corner_radius(CornerRadius::same(255))
                     .desired_width(ui.available_width() - 110.0)
-                    .text(RichText::new(format!("{:.0}%", frac * 100.0)).color(FG)),
+                    .text(RichText::new(format!("{:.0}%", frac * 100.0)).color(Color32::WHITE)),
             );
-            if ui.button("Cancel").clicked() {
+            if ui.add(soft_button(&pal, &st, "Cancel").min_size(vec2(96.0, 34.0))).clicked() {
                 job.cancel.store(true, Ordering::SeqCst);
             }
         });
         let current = job.current.lock().map(|c| c.clone()).unwrap_or_default();
-        ui.label(format!(
-            "{}/{} files · {} of {} · {}/s · about {} left{}    {}",
-            done + skipped + failed,
-            files,
-            human_size(done_b),
-            human_size(total),
-            human_size(speed as u64),
-            fmt_secs(remaining),
-            if failed > 0 { format!(" · {failed} failed") } else { String::new() },
-            current
-        ));
+        ui.label(
+            RichText::new(format!(
+                "{}/{} files · {} of {} · {}/s · about {} left{}    {}",
+                done + skipped + failed,
+                files,
+                human_size(done_b),
+                human_size(total),
+                human_size(speed as u64),
+                fmt_secs(remaining),
+                if failed > 0 { format!(" · {failed} failed") } else { String::new() },
+                current
+            ))
+            .color(pal.muted),
+        );
         ui.ctx().request_repaint_after(Duration::from_millis(150));
     }
 
     // ------------------------------------------------------------------ export dialog
 
     fn export_dialog(&mut self, ctx: &egui::Context) {
+        let (pal, st) = (self.pal, self.settings.clone());
         let Some(d) = &mut self.dialog else { return };
         let mut start = false;
         let mut close = false;
         let modal = egui::Modal::new(Id::unique("mackup-export-dialog"))
-            .frame(Frame::new().fill(layer(1)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(20)))
+            .frame(card(&pal, st.r_panel(), Margin::same(24)))
             .show(ctx, |ui| {
-                ui.set_width(460.0);
-                ui.label(RichText::new(&d.title).size(18.0).strong());
+                ui.set_width(480.0);
+                ui.label(RichText::new(&d.title).font(bold(st.font_size * 1.4)));
                 let bytes: u64 = d.sources.iter().map(|i| i.size).sum();
                 if !d.from_files {
-                    ui.label(format!("{} total", human_size(bytes)));
+                    ui.label(RichText::new(format!("{} total", human_size(bytes))).color(pal.muted));
                 }
                 ui.add_space(10.0);
 
-                ui.label(RichText::new("FORMAT").small().strong());
-                Frame::new().fill(layer(2)).corner_radius(CornerRadius::same(6)).inner_margin(Margin::same(8)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                let group = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
+                    Frame::new()
+                        .fill(pal.well)
+                        .corner_radius(CornerRadius::same(st.r_ctrl()))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            add(ui);
+                        });
+                };
+                section_label(ui, &pal, &st, "Format");
+                group(ui, &mut |ui| {
                     ui.radio_value(&mut d.format, Format::Zip, "ZIP archive (single file, stored without recompression)");
                     ui.radio_value(&mut d.format, Format::Originals, "Original files (HEIC / JPG / PNG / MOV, exactly as on the device)");
                     if d.format == Format::Originals {
-                        ui.label(RichText::new("Files already in the destination are skipped, so running it again only copies new items.").small());
+                        ui.label(
+                            RichText::new("Files already in the destination are skipped, so running it again only copies new items.")
+                                .color(pal.muted)
+                                .size(st.font_size * 0.88),
+                        );
                     }
                 });
-                ui.add_space(8.0);
-                ui.label(RichText::new("FOLDER STRUCTURE").small().strong());
-                Frame::new().fill(layer(2)).corner_radius(CornerRadius::same(6)).inner_margin(Margin::same(8)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
+                ui.add_space(6.0);
+                section_label(ui, &pal, &st, "Folder structure");
+                group(ui, &mut |ui| {
                     ui.radio_value(&mut d.layout, Layout::Dated, "By date: Year / Year-Month / Year-Month-Day");
                     ui.radio_value(&mut d.layout, Layout::Flat, "Flat: everything in one folder");
                     if d.from_files {
                         ui.radio_value(&mut d.layout, Layout::KeepFolders, "Keep the device's folder structure");
                     }
                 });
-                ui.add_space(8.0);
-                ui.label(RichText::new("DESTINATION").small().strong());
+                ui.add_space(6.0);
+                section_label(ui, &pal, &st, "Destination");
                 ui.horizontal(|ui| {
-                    let text = d.dest.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "No folder chosen".into());
-                    if ui.button("Browse…").clicked() {
+                    if ui.add(soft_button(&pal, &st, "Browse…")).clicked() {
                         let mut dlg = rfd::FileDialog::new().set_title("Choose where to save the backup");
                         if let Some(p) = &d.dest {
                             dlg = dlg.set_directory(p);
@@ -1015,14 +1543,15 @@ impl MackupApp {
                             d.dest = Some(p);
                         }
                     }
-                    ui.add(egui::Label::new(text).truncate());
+                    let text = d.dest.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "No folder chosen".into());
+                    ui.add(egui::Label::new(RichText::new(text).color(pal.muted)).truncate());
                 });
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(d.dest.is_some() && !d.sources.is_empty(), accent_button("Start export")).clicked() {
+                    if ui.add_enabled(d.dest.is_some() && !d.sources.is_empty(), accent_button(&pal, &st, "Start export")).clicked() {
                         start = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.add(soft_button(&pal, &st, "Cancel").min_size(vec2(0.0, 40.0))).clicked() {
                         close = true;
                     }
                 });
@@ -1051,18 +1580,175 @@ impl MackupApp {
         }
     }
 
-    fn empty_state(&mut self, ui: &mut egui::Ui) {
+    // ------------------------------------------------------------------ settings dialog
+
+    fn settings_dialog(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let (pal, cur) = (self.pal, self.settings.clone());
+        let mut s = cur.clone();
+        let mut fonts_changed = false;
+        let mut apply_scale = false;
+        let mut close = false;
+        let modal = egui::Modal::new(Id::unique("mackup-settings"))
+            .frame(card(&pal, cur.r_panel(), Margin::same(24)))
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+                ui.label(RichText::new("Settings").font(bold(cur.font_size * 1.4)));
+                ui.add_space(8.0);
+
+                section_label(ui, &pal, &cur, "Appearance");
+                egui::Grid::new("appearance").num_columns(2).spacing([18.0, 12.0]).min_col_width(130.0).show(ui, |ui| {
+                    ui.label("Theme");
+                    segmented(ui, &pal, &cur, &[(ThemeMode::Dark, "Dark"), (ThemeMode::Light, "Light")], &mut s.theme, false);
+                    ui.end_row();
+
+                    ui.label("Shade");
+                    match s.theme {
+                        ThemeMode::Dark => {
+                            let opts: Vec<(usize, &str)> = DARK_LEVELS.iter().enumerate().map(|(i, (n, _))| (i, *n)).collect();
+                            segmented(ui, &pal, &cur, &opts, &mut s.dark_level, false);
+                        }
+                        ThemeMode::Light => {
+                            let opts: Vec<(usize, &str)> = LIGHT_LEVELS.iter().enumerate().map(|(i, (n, _))| (i, *n)).collect();
+                            segmented(ui, &pal, &cur, &opts, &mut s.light_level, false);
+                        }
+                    }
+                    ui.end_row();
+
+                    ui.label("Accent colour");
+                    ui.horizontal(|ui| {
+                        for c in ACCENT_PRESETS {
+                            let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                            let on = s.accent == c;
+                            ui.painter().circle_filled(r.center(), 11.0, c);
+                            if on {
+                                ui.painter().circle_stroke(r.center(), 13.0, Stroke::new(2.0, pal.fg));
+                            } else if resp.hovered() {
+                                ui.painter().circle_stroke(r.center(), 13.0, Stroke::new(1.0, pal.muted));
+                            }
+                            if resp.clicked() {
+                                s.accent = c;
+                            }
+                        }
+                        let mut rgb = [s.accent.r(), s.accent.g(), s.accent.b()];
+                        if ui.color_edit_button_srgb(&mut rgb).on_hover_text("Custom colour").changed() {
+                            s.accent = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Border radius");
+                    ui.add(egui::Slider::new(&mut s.radius, 0.0..=28.0).step_by(1.0).suffix(" px"));
+                    ui.end_row();
+
+                    ui.label("Panel gap");
+                    ui.add(egui::Slider::new(&mut s.gap, 0.0..=32.0).step_by(1.0).suffix(" px"));
+                    ui.end_row();
+                });
+
+                ui.add_space(10.0);
+                section_label(ui, &pal, &cur, "Text");
+                egui::Grid::new("text").num_columns(2).spacing([18.0, 12.0]).min_col_width(130.0).show(ui, |ui| {
+                    ui.label("Font");
+                    egui::ComboBox::from_id_salt("font").selected_text(s.font.clone()).width(220.0).show_ui(ui, |ui| {
+                        for f in &self.fonts {
+                            if ui.selectable_label(s.font == *f, *f).clicked() && s.font != *f {
+                                s.font = f.to_string();
+                                fonts_changed = true;
+                            }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Font size");
+                    ui.add(egui::Slider::new(&mut s.font_size, 10.0..=22.0).step_by(1.0).suffix(" px"));
+                    ui.end_row();
+
+                    ui.label("UI scale");
+                    let resp = ui.add(
+                        egui::Slider::new(&mut s.ui_scale, 0.75..=2.0)
+                            .step_by(0.05)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                            .custom_parser(|t| t.trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0)),
+                    );
+                    // Apply the zoom once the slider is released, so it doesn't move under the cursor.
+                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                        apply_scale = true;
+                    }
+                    ui.end_row();
+                });
+
+                ui.add_space(10.0);
+                section_label(ui, &pal, &cur, "Export");
+                egui::Grid::new("export").num_columns(2).spacing([18.0, 12.0]).min_col_width(130.0).show(ui, |ui| {
+                    ui.label("Default output folder");
+                    ui.vertical(|ui| {
+                        let text = s.output.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Ask every time".into());
+                        ui.add(egui::Label::new(RichText::new(text).color(pal.muted)).truncate());
+                        ui.horizontal(|ui| {
+                            if ui.add(soft_button(&pal, &cur, "Browse…")).clicked() {
+                                let mut dlg = rfd::FileDialog::new().set_title("Default folder for exports");
+                                if let Some(p) = &s.output {
+                                    dlg = dlg.set_directory(p);
+                                }
+                                if let Some(p) = dlg.pick_folder() {
+                                    s.output = Some(p);
+                                }
+                            }
+                            if ui.add_enabled(s.output.is_some(), soft_button(&pal, &cur, "Clear")).clicked() {
+                                s.output = None;
+                            }
+                        });
+                    });
+                    ui.end_row();
+                });
+
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    if ui.add(accent_button(&pal, &cur, "Done")).clicked() {
+                        close = true;
+                    }
+                    if ui.add(soft_button(&pal, &cur, "Reset to defaults").min_size(vec2(0.0, 40.0))).clicked() {
+                        let keep = (s.tile, s.detailed);
+                        s = Settings::default();
+                        (s.tile, s.detailed) = keep;
+                        fonts_changed = true;
+                        apply_scale = true;
+                    }
+                });
+            });
+        if modal.should_close() {
+            close = true;
+        }
+        // Commit the zoom on close too, in case the slider was still held.
+        if close && s.ui_scale != cur.ui_scale {
+            apply_scale = true;
+        }
+        if s != cur || fonts_changed || apply_scale {
+            self.set_appearance(ctx, s, fonts_changed, apply_scale);
+        }
+        if close {
+            self.settings_open = false;
+        }
+    }
+
+    fn empty_state(&mut self, ui: &mut Ui) {
+        let (pal, st) = (self.pal, self.settings.clone());
         ui.vertical_centered(|ui| {
-            ui.add_space(ui.available_height() * 0.3);
-            ui.label(RichText::new("Connect your iPhone").size(22.0).strong());
+            ui.add_space((ui.available_height() * 0.28).max(20.0));
+            ui.label(RichText::new("Connect your iPhone").font(bold(st.font_size * 1.6)));
             ui.add_space(6.0);
-            ui.label("Plug it in with a USB cable, unlock it and tap “Trust This Computer”.");
-            ui.label("Windows needs Apple's device driver: install the Apple Devices app (or iTunes).");
+            ui.label(RichText::new("Plug it in with a USB cable, unlock it and tap “Trust This Computer”.").color(pal.muted));
+            ui.label(
+                RichText::new("Windows needs Apple's device driver: install the Apple Devices app (or iTunes).").color(pal.muted),
+            );
             if let Some(e) = &self.device_error {
-                ui.label(RichText::new(e).small());
+                ui.label(RichText::new(e).small().color(pal.danger));
             }
-            ui.add_space(10.0);
-            if ui.add(accent_button("Check again")).clicked() {
+            ui.add_space(12.0);
+            if ui.add(accent_button(&pal, &st, "Check again")).clicked() {
                 self.refresh_devices(ui.ctx());
             }
         });
@@ -1070,7 +1756,7 @@ impl MackupApp {
 }
 
 impl eframe::App for MackupApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.frame_no += 1;
         self.pump(&ctx);
@@ -1082,68 +1768,72 @@ impl eframe::App for MackupApp {
         }
         self.rebuild_view();
 
-        egui::Panel::top("top").frame(panel_frame(1)).show(ui, |ui| self.top_bar(ui));
-        egui::Panel::bottom("bottom").frame(panel_frame(1)).show(ui, |ui| self.bottom_bar(ui));
+        let pal = self.pal;
+        let st = self.settings.clone();
+        let g = st.gap.round() as i8;
+        let bg = |m: Margin| Frame::new().fill(pal.bg).inner_margin(m);
 
-        if self.session.is_none() {
-            egui::CentralPanel::default().frame(panel_frame(0)).show(ui, |ui| self.empty_state(ui));
-            return;
-        }
-        match self.tab {
-            Tab::Photos => {
-                egui::Panel::left("filters")
-                    .resizable(false)
-                    .exact_size(230.0)
-                    .frame(panel_frame(1))
-                    .show(ui, |ui| self.filters_panel(ui));
-                egui::CentralPanel::default()
-                    .frame(Frame::new().fill(layer(0)).inner_margin(Margin::same(12)))
-                    .show(ui, |ui| {
-                        if self.session.as_ref().is_some_and(|s| s.transfer_stuck.load(Ordering::Relaxed)) {
-                            Frame::new()
-                                .fill(Color32::from_rgb(0xB0, 0x30, 0x30))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::same(10))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new(
-                                            "The iPhone is listing photos but not sending any data. Unplug it, plug it back in, unlock it, then press Refresh.",
-                                        )
-                                        .color(Color32::WHITE)
-                                        .strong(),
-                                    );
-                                });
-                            ui.add_space(8.0);
-                        }
-                        if let ScanState::Error(e) = &self.scan {
-                            ui.label(RichText::new(format!("Could not read the device: {e}")).strong());
-                            ui.label("Unlock the iPhone, tap “Trust”, then press Refresh.");
-                            return;
-                        }
-                        if self.items.is_empty() {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(80.0);
-                                if matches!(self.scan, ScanState::Done) {
-                                    ui.label("No photos found. Make sure the iPhone is unlocked and trusts this computer, then press Refresh.");
-                                } else {
-                                    ui.spinner();
-                                    ui.label("Reading your photo library… (keep the iPhone unlocked)");
-                                }
-                            });
-                            return;
-                        }
-                        self.photo_grid(ui);
-                    });
-            }
-            Tab::Files => {
-                egui::CentralPanel::default()
-                    .frame(Frame::new().fill(layer(0)).inner_margin(Margin::same(12)))
-                    .show(ui, |ui| self.files_view(ui));
-            }
-        }
+        // Docked, always visible: sidebar (full height), then header and footer, then the viewer.
+        egui::Panel::left("sidebar")
+            .resizable(false)
+            .show_separator_line(false)
+            .exact_size(SIDEBAR_W + st.gap)
+            .frame(bg(Margin { left: g, right: 0, top: g, bottom: g }))
+            .show(ui, |ui| {
+                // Painted by hand with an explicit content rect: the sidebar must never be wider
+                // than its panel, whatever its widgets ask for.
+                let outer = ui.max_rect().with_max_x(ui.max_rect().right() - 1.0);
+                let radius = CornerRadius::same(st.r_panel());
+                let p = ui.painter();
+                p.add(Shadow { offset: [0, 8], blur: 24, spread: 0, color: pal.shadow }.as_shape(outer, radius));
+                p.rect(outer, radius, pal.panel, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+                let inner = Rect::from_min_max(outer.min + vec2(18.0, 14.0), outer.max - vec2(18.0, 18.0));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(ELayout::top_down(Align::Min)));
+                child.set_clip_rect(outer.shrink(1.0));
+                self.sidebar(&mut child);
+                ui.allocate_rect(outer, Sense::hover());
+            });
+        egui::Panel::top("header")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(bg(Margin { left: g, right: g, top: g, bottom: 0 }))
+            .show(ui, |ui| {
+                card(&pal, st.r_bar(), Margin { left: 12, right: 12, top: 10, bottom: 10 }).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    self.header(ui);
+                });
+            });
+        egui::Panel::bottom("footer")
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(bg(Margin { left: g, right: g, top: 0, bottom: g }))
+            .show(ui, |ui| {
+                card(&pal, st.r_bar(), Margin { left: 20, right: 10, top: 10, bottom: 10 }).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    self.footer(ui);
+                });
+            });
+        egui::CentralPanel::default().frame(bg(Margin::same(g))).show(ui, |ui| {
+            card(&pal, st.r_panel(), Margin { left: 22, right: 10, top: 18, bottom: 0 }).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                match self.tab {
+                    Tab::Photos => self.photos_main(ui),
+                    Tab::Files => self.files_main(ui),
+                }
+            });
+        });
         self.export_dialog(&ctx);
+        self.settings_dialog(&ctx);
     }
+}
+
+/// A fixed-size, left-aligned table cell.
+fn cell(ui: &mut Ui, size: [f32; 2], widget: impl egui::Widget) -> Response {
+    ui.allocate_ui_with_layout(vec2(size[0], size[1]), ELayout::left_to_right(Align::Center), |ui| {
+        ui.set_min_size(vec2(size[0], size[1]));
+        ui.add(widget)
+    })
+    .inner
 }
 
 fn toggle<T: std::hash::Hash + Eq>(set: &mut HashSet<T>, v: T) {
@@ -1152,11 +1842,11 @@ fn toggle<T: std::hash::Hash + Eq>(set: &mut HashSet<T>, v: T) {
     }
 }
 
-fn placeholder(p: &egui::Painter, r: Rect, name: &str, failed: bool) {
-    p.rect_filled(r, CornerRadius::same(4), layer(3));
+fn placeholder(p: &Painter, pal: &Palette, r: Rect, radius: CornerRadius, name: &str, failed: bool) {
+    p.rect_filled(r, radius, pal.well);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_uppercase()).unwrap_or_default();
-    let col = if failed { FG } else { FG.gamma_multiply(0.5) };
-    p.text(r.center(), Align2::CENTER_CENTER, ext, FontId::proportional(14.0), col);
+    let col = if failed { pal.muted } else { pal.faint };
+    p.text(r.center(), Align2::CENTER_CENTER, ext, bold(13.0), col);
 }
 
 fn elide(s: &str, max: usize) -> String {

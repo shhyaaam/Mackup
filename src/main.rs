@@ -5,6 +5,7 @@ mod app;
 mod export;
 mod model;
 mod probe;
+mod settings;
 mod workers;
 mod wpd;
 
@@ -28,7 +29,7 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Mackup")
             .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([820.0, 520.0]),
+            .with_min_inner_size([960.0, 600.0]),
         ..Default::default()
     };
     eframe::run_native("Mackup", options, Box::new(|cc| Ok(Box::new(app::MackupApp::new(cc)))))

@@ -7,17 +7,26 @@ to any folder as a ZIP archive or as the original files.
 
 ## Features
 
-- **Photos view**: thumbnail grid of every photo and video on the connected iPhone.
+- **Layout**: a docked sidebar (filters), header (device, Photos/Files, scan status, settings)
+  and footer (counts and export actions), always visible around a scrollable viewer.
+- **Photos view**: thumbnail grid of every photo and video on the connected iPhone, in a
+  *Detailed* (name, size, type, date) or *Compact* view, with an adjustable tile size.
   - Group by **Year / Month / Day** (or no grouping).
   - Filter by date using the Year › Month › Day tree, and by type (photos / videos).
   - Click to select, Shift+click to select a range, or select a whole date group at once.
 - **Files view**: browse the device's file system and export any files or folders.
-- **Export** (*Back up all*, *Export selected*, *Export shown*):
+- **Export** (*Back up all*, *Export selected*):
   - **ZIP**: a single archive. Entries are *stored*, not recompressed, because photos are
     already compressed and this keeps the export as fast as the disk can write.
   - **Original files**: HEIC / JPG / PNG / MOV, byte-for-byte as they are on the device.
   - Folder structure: by date (`2024/2024-03/2024-03-15/`), flat, or the device's own folders.
-  - The destination is chosen with the native Windows folder picker.
+  - The destination is chosen with the native Windows folder picker, or set once as the
+    default output folder in Settings.
+- **Settings** (gear button, saved to `%APPDATA%\Mackup\settings.ini`): theme (Dark or Light,
+  each in four shades: Midnight / Charcoal / Graphite / Slate and Paper / Mist / Silver / Ash),
+  accent colour (presets or any colour), border radius, panel gap, font (installed Windows
+  fonts), font size, UI scale and the default output folder. The default look is Charcoal
+  with a `#0077B6` accent.
 
 ## Speed and reliability
 
@@ -104,5 +113,6 @@ cargo run --release -- --bench-read                    # raw USB read throughput
 | `src/workers.rs` | Background scan, thumbnail and file-browser threads (one device connection each). |
 | `src/export.rs` | The export engine: pipelined, verified, retried and atomic. |
 | `src/model.rs` | Data types, date grouping, naming helpers. |
-| `src/app.rs` | egui UI and the flat theme (`#DADADA` / `#252525` / `#22AADD`, each layer 5 units darker). |
+| `src/app.rs` | egui UI: docked panels, photo grid, Files browser, export and settings dialogs. |
+| `src/settings.rs` | Settings (load/save), the palette derived from theme + shade + accent, and font loading. |
 | `src/probe.rs` | `--probe` self-test. |
