@@ -36,7 +36,7 @@ Read-only guarantees:
 - **Viewer**: double-click a photo or video to open it full size; **←/→** step through the
   current view, **Esc** closes. Photos are decoded at full resolution (HEIC via Windows'
   HEIF codec). Videos play in your default player from a temporary copy on this PC
-  (`%TEMP%\Mackupiewer`, cleared when Mackup starts); the phone is still only read.
+  (`%TEMP%\Mackup\viewer`, cleared when Mackup starts); the phone is still only read.
 - **Export** (*Backup All*, *Export Selected*):
   - **ZIP**: a single archive. Entries are *stored*, not recompressed, because photos are
     already compressed and this keeps the export as fast as the disk can write.
