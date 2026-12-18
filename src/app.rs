@@ -194,6 +194,40 @@ fn soft_button(pal: &Palette, st: &Settings, text: &str) -> Button<'static> {
         .min_size(vec2(0.0, 38.0))
 }
 
+/// A primary (accent) or secondary action button with hover, press and disabled states.
+fn action_button(ui: &mut Ui, pal: &Palette, st: &Settings, text: &str, primary: bool, enabled: bool) -> Response {
+    let g = ui.painter().layout_no_wrap(text.to_string(), bold(st.font_size), Color32::WHITE);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 36.0, 40.0), sense);
+    let (hovered, pressed) = (enabled && resp.hovered(), enabled && resp.is_pointer_button_down_on());
+    let (fill, text_col, stroke) = if primary {
+        let fill = if pressed {
+            pal.accent.lerp_to_gamma(Color32::BLACK, 0.15)
+        } else if hovered {
+            pal.accent.lerp_to_gamma(Color32::WHITE, 0.14)
+        } else {
+            pal.accent
+        };
+        (fill, Color32::WHITE, Stroke::NONE)
+    } else {
+        let fill = if pressed {
+            pal.hover
+        } else if hovered {
+            pal.raised
+        } else {
+            pal.control
+        };
+        let border = if hovered { pal.accent.gamma_multiply(0.7) } else { pal.border };
+        (fill, pal.fg, Stroke::new(1.0, border))
+    };
+    let alpha = if enabled { 1.0 } else { 0.4 };
+    let p = ui.painter();
+    p.rect(rect, CornerRadius::same(st.r_ctrl()), fill.gamma_multiply(alpha), stroke, StrokeKind::Inside);
+    let pos = rect.center() - g.size() / 2.0 + vec2(0.0, if pressed { 1.0 } else { 0.0 });
+    p.galley_with_override_text_color(pos, g, text_col.gamma_multiply(alpha));
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
 fn accent_button(pal: &Palette, st: &Settings, text: &str) -> Button<'static> {
     Button::new(RichText::new(text.to_string()).color(Color32::WHITE).family(bold_family()))
         .fill(pal.accent)
@@ -442,9 +476,10 @@ fn list_row(
             let g = p.layout_no_wrap(n.clone(), f.clone(), col);
             let pill = Rect::from_center_size(
                 pos2(rect.right() - 12.0 - g.size().x / 2.0 - 4.0, rect.center().y),
-                g.size() + vec2(16.0, 4.0),
+                g.size() + vec2(16.0, 6.0),
             );
-            p.rect_filled(pill, CornerRadius::same(255), Color32::from_white_alpha(56));
+            // Follows the Border radius setting, like the item-count pill next to the title.
+            p.rect_filled(pill, CornerRadius::same(st.r_ctrl()), Color32::from_white_alpha(56));
         }
         p.text(pos2(rect.right() - 16.0, rect.center().y), Align2::RIGHT_CENTER, n, f, mcol);
     }
@@ -1194,10 +1229,11 @@ impl MackupApp {
         // Title row.
         ui.horizontal(|ui| {
             ui.label(RichText::new(self.view_title()).font(bold(st.font_size * 1.7)));
+            ui.add_space(8.0);
             Frame::new()
                 .fill(pal.well)
-                .corner_radius(CornerRadius::same(255))
-                .inner_margin(Margin::symmetric(10, 4))
+                .corner_radius(CornerRadius::same(st.r_ctrl()))
+                .inner_margin(Margin::symmetric(12, 5))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(format!("{} items · {}", thousands(self.view.order.len()), human_size(self.view.bytes)))
@@ -1630,11 +1666,11 @@ impl MackupApp {
                     ui.label(RichText::new(human_size(sel_bytes)).color(pal.muted));
                     ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
                         let can = self.session.is_some() && !self.items.is_empty();
-                        if ui.add_enabled(can, accent_button(&pal, &st, "Backup All")).clicked() {
+                        if action_button(ui, &pal, &st, "Backup All", true, can).clicked() {
                             let all = self.items.clone();
                             self.open_export(&format!("Back up all {} items", thousands(all.len())), all, false);
                         }
-                        if ui.add_enabled(n > 0, soft_button(&pal, &st, "Export selected…").min_size(vec2(0.0, 40.0))).clicked() {
+                        if action_button(ui, &pal, &st, "Export Selected", false, n > 0).clicked() {
                             let sel = self.selected_items();
                             self.open_export(&format!("Export {} selected items", thousands(sel.len())), sel, false);
                         }
@@ -1645,7 +1681,7 @@ impl MackupApp {
                     let col = if n > 0 { pal.accent_text } else { pal.fg };
                     ui.label(RichText::new(format!("{n} selected")).family(bold_family()).color(col));
                     ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
-                        if ui.add_enabled(n > 0, accent_button(&pal, &st, "Export selected…")).clicked() {
+                        if action_button(ui, &pal, &st, "Export Selected", true, n > 0).clicked() {
                             let sel: Vec<Item> = self.file_sel.values().cloned().collect();
                             self.open_export(&format!("Export {} selected files/folders", sel.len()), sel, true);
                         }
@@ -1809,7 +1845,7 @@ impl MackupApp {
                 });
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(d.dest.is_some() && !d.sources.is_empty(), accent_button(&pal, &st, "Start export")).clicked() {
+                    if action_button(ui, &pal, &st, "Start export", true, d.dest.is_some() && !d.sources.is_empty()).clicked() {
                         start = true;
                     }
                     if ui.add(soft_button(&pal, &st, "Cancel").min_size(vec2(0.0, 40.0))).clicked() {

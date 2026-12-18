@@ -33,7 +33,7 @@ Read-only guarantees:
   - Filter by date using the Year › Month › Day tree, and by type (photos / videos).
   - Click to select, Shift+click to select a range, or select a whole date group at once.
 - **Files view**: browse the device's file system and export any files or folders.
-- **Export** (*Back up all*, *Export selected*):
+- **Export** (*Backup All*, *Export Selected*):
   - **ZIP**: a single archive. Entries are *stored*, not recompressed, because photos are
     already compressed and this keeps the export as fast as the disk can write.
   - **Original files**: HEIC / JPG / PNG / MOV, byte-for-byte as they are on the device.
