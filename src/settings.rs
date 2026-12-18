@@ -104,6 +104,8 @@ pub struct Settings {
     pub ui_scale: f32,
     pub tile: f32,
     pub detailed: bool,
+    /// The left panel is shown (it can be collapsed from the main view).
+    pub sidebar: bool,
 }
 
 impl Default for Settings {
@@ -121,6 +123,7 @@ impl Default for Settings {
             ui_scale: 1.0,
             tile: 150.0,
             detailed: true,
+            sidebar: true,
         }
     }
 }
@@ -163,6 +166,7 @@ impl Settings {
                 "ui_scale" => s.ui_scale = f().unwrap_or(s.ui_scale).clamp(0.75, 2.0),
                 "tile" => s.tile = f().unwrap_or(s.tile).clamp(100.0, 260.0),
                 "detailed" => s.detailed = v != "false",
+                "sidebar" => s.sidebar = v != "false",
                 _ => {}
             }
         }
@@ -175,7 +179,7 @@ impl Settings {
             let _ = std::fs::create_dir_all(dir);
         }
         let text = format!(
-            "radius={}\ngap={}\naccent={}\ntheme={}\ndark_level={}\nlight_level={}\noutput={}\nfont={}\nfont_size={}\nui_scale={}\ntile={}\ndetailed={}\n",
+            "radius={}\ngap={}\naccent={}\ntheme={}\ndark_level={}\nlight_level={}\noutput={}\nfont={}\nfont_size={}\nui_scale={}\ntile={}\ndetailed={}\nsidebar={}\n",
             self.radius,
             self.gap,
             hex(self.accent),
@@ -187,7 +191,8 @@ impl Settings {
             self.font_size,
             self.ui_scale,
             self.tile,
-            self.detailed
+            self.detailed,
+            self.sidebar
         );
         let _ = std::fs::write(p, text);
     }

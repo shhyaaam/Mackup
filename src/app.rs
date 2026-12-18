@@ -92,6 +92,16 @@ fn card(pal: &Palette, radius: u8, margin: Margin) -> Frame {
         .shadow(Shadow { offset: [0, 8], blur: 24, spread: 0, color: pal.shadow })
 }
 
+/// A dialog card: lifted off the dimmed app with a large, soft drop shadow.
+fn modal_card(pal: &Palette, radius: u8) -> Frame {
+    card(pal, radius, Margin::same(24)).shadow(Shadow {
+        offset: [0, 24],
+        blur: 90,
+        spread: 10,
+        color: Color32::from_black_alpha(if pal.dark { 255 } else { 110 }),
+    })
+}
+
 fn section_label(ui: &mut Ui, pal: &Palette, st: &Settings, text: &str) {
     ui.label(RichText::new(text.to_uppercase()).font(bold(st.font_size * 0.82)).color(pal.muted));
 }
@@ -201,6 +211,19 @@ fn segmented<T: Copy + PartialEq>(
     cur: &mut T,
     fill_width: bool,
 ) -> bool {
+    segmented_h(ui, pal, st, opts, cur, fill_width, 30.0)
+}
+
+/// [`segmented`] with a given segment height.
+fn segmented_h<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    pal: &Palette,
+    st: &Settings,
+    opts: &[(T, &str)],
+    cur: &mut T,
+    fill_width: bool,
+    h: f32,
+) -> bool {
     let mut changed = false;
     let r = st.r_seg();
     // Measure before the well's 4 px margin, so the control never grows its parent.
@@ -211,7 +234,9 @@ fn segmented<T: Copy + PartialEq>(
         .inner_margin(Margin::same(4))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            ui.spacing_mut().button_padding = vec2(10.0, 4.0);
+            // Short segments (the header) get less vertical padding so the text fits `h`.
+            ui.spacing_mut().button_padding = vec2(10.0, if h < 30.0 { 1.0 } else { 4.0 });
+            ui.spacing_mut().interact_size.y = h;
             ui.horizontal(|ui| {
                 let n = opts.len() as f32;
                 let w = if fill_width { ((outer - 4.0 * (n - 1.0)) / n).floor() } else { 0.0 };
@@ -225,7 +250,7 @@ fn segmented<T: Copy + PartialEq>(
                     };
                     let b = Button::new(text)
                         .fill(if on { pal.raised } else { Color32::TRANSPARENT })
-                        .min_size(vec2(w, 30.0))
+                        .min_size(vec2(w, h))
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(r));
                     if ui.add(b).clicked() && !on {
@@ -238,10 +263,53 @@ fn segmented<T: Copy + PartialEq>(
     changed
 }
 
+/// A segmented control whose segments carry an icon before the label. Built for a
+/// right-to-left layout: `opts` are listed right to left.
+fn icon_segmented<T: Copy + PartialEq>(ui: &mut Ui, pal: &Palette, st: &Settings, opts: &[(T, Icon, &str)], cur: &mut T) -> bool {
+    let mut changed = false;
+    let r = st.r_seg();
+    Frame::new()
+        .fill(pal.well)
+        .corner_radius(CornerRadius::same(r.saturating_add(4)))
+        .inner_margin(Margin::same(4))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (v, icon, label) in opts {
+                let on = *cur == *v;
+                let font = if on { bold(st.font_size * 0.95) } else { FontId::proportional(st.font_size * 0.95) };
+                let col = if on { pal.fg } else { pal.muted };
+                let g = ui.painter().layout_no_wrap(label.to_string(), font, col);
+                let (rect, resp) = ui.allocate_exact_size(vec2(12.0 + 14.0 + 8.0 + g.size().x + 14.0, BAR_H - 8.0), Sense::click());
+                let p = ui.painter();
+                if on {
+                    p.rect_filled(rect, CornerRadius::same(r), pal.raised);
+                } else if resp.hovered() {
+                    p.rect_filled(rect, CornerRadius::same(r), pal.hover);
+                }
+                paint_icon(p, *icon, pos2(rect.left() + 19.0, rect.center().y), col);
+                p.galley(pos2(rect.left() + 34.0, rect.center().y - g.size().y / 2.0), g, col);
+                if resp.clicked() && !on {
+                    *cur = *v;
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
 #[derive(Clone, Copy)]
 enum Icon {
     Refresh,
     Gear,
+    Phone,
+    /// 3×3 small squares.
+    GridSmall,
+    /// 2×2 squares.
+    GridLarge,
+    /// Arrows pointing out: hide the sidebar.
+    Expand,
+    /// Arrows pointing in: show the sidebar again.
+    Shrink,
 }
 
 fn paint_icon(p: &Painter, icon: Icon, c: Pos2, col: Color32) {
@@ -266,19 +334,54 @@ fn paint_icon(p: &Painter, icon: Icon, c: Pos2, col: Color32) {
             ));
         }
         Icon::Gear => {
-            p.circle_stroke(c, 2.6, Stroke::new(1.7, col));
-            p.circle_stroke(c, 6.0, Stroke::new(1.7, col));
+            p.circle_stroke(c, 2.3, Stroke::new(1.5, col));
+            p.circle_stroke(c, 5.4, Stroke::new(1.5, col));
             for i in 0..8 {
                 let a = i as f32 * TAU / 8.0;
                 let d = vec2(a.cos(), a.sin());
-                p.line_segment([c + d * 6.0, c + d * 8.8], Stroke::new(2.6, col));
+                p.line_segment([c + d * 5.4, c + d * 7.8], Stroke::new(2.3, col));
+            }
+        }
+        Icon::Phone => {
+            let r = Rect::from_center_size(c, vec2(9.0, 14.0));
+            p.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.4, col), StrokeKind::Inside);
+            p.line_segment([pos2(c.x - 1.5, r.bottom() - 2.6), pos2(c.x + 1.5, r.bottom() - 2.6)], Stroke::new(1.2, col));
+        }
+        Icon::GridSmall | Icon::GridLarge => {
+            let (n, cell, gap) = if matches!(icon, Icon::GridSmall) { (3, 3.2, 1.6) } else { (2, 5.0, 2.0) };
+            let total = n as f32 * cell + (n - 1) as f32 * gap;
+            let o = c - vec2(total, total) / 2.0;
+            for i in 0..n {
+                for j in 0..n {
+                    let min = o + vec2(i as f32, j as f32) * (cell + gap);
+                    p.rect_stroke(
+                        Rect::from_min_size(min, vec2(cell, cell)),
+                        CornerRadius::same(1),
+                        Stroke::new(1.2, col),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+        Icon::Expand | Icon::Shrink => {
+            let s = Stroke::new(1.6, col);
+            for d in [vec2(1.0, -1.0), vec2(-1.0, 1.0)] {
+                // Outward: the arrow head sits at the corner; inward: near the centre.
+                let (tip, tail) = if matches!(icon, Icon::Expand) { (c + d * 6.0, c + d * 1.5) } else { (c + d * 1.5, c + d * 6.0) };
+                p.line_segment([tail, tip], s);
+                let back = (tail - tip).normalized() * 4.0;
+                p.line_segment([tip, tip + vec2(back.x, 0.0)], s);
+                p.line_segment([tip, tip + vec2(0.0, back.y)], s);
             }
         }
     }
 }
 
+/// Height of the controls in the header bar.
+const BAR_H: f32 = 32.0;
+
 fn icon_button(ui: &mut Ui, pal: &Palette, st: &Settings, icon: Icon, tip: &str) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(BAR_H, BAR_H), Sense::click());
     let fill = if resp.hovered() { pal.raised } else { pal.control };
     let p = ui.painter();
     p.rect(rect, CornerRadius::same(st.r_ctrl()), fill, Stroke::new(1.0, pal.border), StrokeKind::Inside);
@@ -354,22 +457,17 @@ fn list_row(
 fn protocol_badge(ui: &mut Ui, pal: &Palette, st: &Settings, d: &DeviceInfo) {
     let fallback = d.proto == Protocol::Wpd && d.is_apple();
     let (fg, bg, text) = match d.proto {
-        Protocol::Afc => (pal.accent_text, pal.accent_soft, "AFC · direct"),
-        Protocol::Wpd if fallback => (pal.warn, pal.warn.gamma_multiply(0.16), "WPD · fallback"),
-        Protocol::Wpd => (pal.muted, pal.well, "WPD"),
+        Protocol::Afc => (pal.accent_text, pal.accent_soft, "AFC"),
+        Protocol::Wpd if fallback => (pal.warn, pal.warn.gamma_multiply(0.16), "WPD"),
+        Protocol::Wpd => (pal.muted, pal.control, "WPD"),
     };
-    let r = Frame::new()
-        .fill(bg)
-        .corner_radius(CornerRadius::same(255))
-        .inner_margin(Margin::symmetric(12, 7))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (dot, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                ui.painter().circle_filled(dot.center(), 4.0, fg);
-                ui.label(RichText::new(text).color(fg).family(bold_family()).size(st.font_size * 0.88));
-            });
-        })
-        .response;
+    let font = bold(st.font_size * 0.88);
+    let g = ui.painter().layout_no_wrap(text.to_string(), font, fg);
+    let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 34.0, BAR_H), Sense::hover());
+    let p = ui.painter();
+    p.rect(rect, CornerRadius::same(st.r_ctrl()), bg, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+    p.circle_filled(pos2(rect.left() + 13.0, rect.center().y), 3.5, fg);
+    p.galley(pos2(rect.left() + 22.0, rect.center().y - g.size().y / 2.0), g, fg);
     let mut tip = format!("Protocol: {}
 {}", d.proto.short(), d.proto.describe());
     if let Some(n) = &d.note {
@@ -739,72 +837,54 @@ impl MackupApp {
     fn header(&mut self, ui: &mut Ui) {
         let (pal, st) = (self.pal, self.settings.clone());
         ui.horizontal(|ui| {
-            ui.set_min_height(40.0);
-            let current = self.session.as_ref().map(|s| s.device.name.clone()).unwrap_or_else(|| "No device".into());
-            let mut pick: Option<DeviceInfo> = None;
-            egui::ComboBox::from_id_salt("device")
-                .selected_text(RichText::new(current).family(bold_family()))
-                .width(190.0)
-                .height(400.0)
-                .show_ui(ui, |ui| {
-                    for d in &self.devices {
-                        let on = self.session.as_ref().is_some_and(|s| s.device.id == d.id);
-                        let label = format!("{}  ·  {}", d.name, d.proto.short());
-                        let mut r = ui.selectable_label(on, label);
-                        if let Some(n) = &d.note {
-                            r = r.on_hover_text(n);
-                        }
-                        if r.clicked() {
-                            pick = Some(d.clone());
-                        }
-                    }
-                    if self.devices.is_empty() {
-                        ui.label("No devices found");
-                    }
-                });
-            if let Some(d) = pick {
-                self.connect(d, ui.ctx());
+            ui.set_height(BAR_H);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            self.device_picker(ui, &pal, &st);
+            if let Some(s) = &self.session {
+                protocol_badge(ui, &pal, &st, &s.device);
             }
             if icon_button(ui, &pal, &st, Icon::Refresh, "Reconnect and rescan").clicked() {
                 self.session = None;
                 self.refresh_devices(ui.ctx());
             }
-            if let Some(s) = &self.session {
-                protocol_badge(ui, &pal, &st, &s.device);
-            }
-            ui.add_space(8.0);
-            segmented(ui, &pal, &st, &[(Tab::Photos, "Photos"), (Tab::Files, "Files")], &mut self.tab, false);
+            // Divider.
+            let (r, _) = ui.allocate_exact_size(vec2(9.0, 20.0), Sense::hover());
+            ui.painter().line_segment([r.center_top(), r.center_bottom()], Stroke::new(1.0, pal.border));
+            segmented_h(ui, &pal, &st, &[(Tab::Photos, "Photos"), (Tab::Files, "Files")], &mut self.tab, false, BAR_H - 8.0);
 
             ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
                 if icon_button(ui, &pal, &st, Icon::Gear, "Settings").clicked() {
                     self.settings_open = true;
                 }
-                let status = match &self.scan {
-                    ScanState::Scanning { folders } => Some((
-                        format!("Scanning · {} items in {folders} folders", thousands(self.items.len())),
-                        true,
-                    )),
-                    ScanState::Done => Some((format!("{} photos & videos", thousands(self.items.len())), false)),
-                    ScanState::Error(_) => None,
-                    ScanState::Idle => None,
-                };
                 if let ScanState::Error(_) = &self.scan {
                     ui.label(RichText::new("Could not read device").color(pal.danger));
                 }
-                if let Some((text, spinning)) = status {
-                    Frame::new()
-                        .fill(pal.accent_soft)
-                        .corner_radius(CornerRadius::same(255))
-                        .inner_margin(Margin::symmetric(14, 8))
-                        .show(ui, |ui| {
-                            // Inside the right-to-left header, so the label goes first.
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(text).color(pal.accent_text).size(st.font_size * 0.92));
-                                if spinning {
-                                    ui.add(egui::Spinner::new().size(13.0).color(pal.accent_text));
-                                }
-                            });
-                        });
+                let count = thousands(self.items.len());
+                let status = match &self.scan {
+                    ScanState::Scanning { folders } => Some((count, format!("items · scanning {folders} folders"), true)),
+                    ScanState::Done => Some((count, "photos & videos".to_string(), false)),
+                    _ => None,
+                };
+                if let Some((n, rest, spinning)) = status {
+                    let fs = st.font_size * 0.95;
+                    let gn = ui.painter().layout_no_wrap(n, bold(fs), pal.fg);
+                    let gr = ui.painter().layout_no_wrap(rest, FontId::proportional(fs), pal.muted);
+                    let spin = if spinning { 20.0 } else { 0.0 };
+                    let w = 14.0 + spin + gn.size().x + 6.0 + gr.size().x + 14.0;
+                    let (rect, _) = ui.allocate_exact_size(vec2(w, BAR_H), Sense::hover());
+                    let p = ui.painter();
+                    p.rect(rect, CornerRadius::same(st.r_ctrl()), pal.control, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+                    let mut x = rect.left() + 14.0;
+                    if spinning {
+                        let sr = Rect::from_center_size(pos2(x + 6.0, rect.center().y), vec2(12.0, 12.0));
+                        egui::Spinner::new().color(pal.accent_text).paint_at(ui, sr);
+                        x += spin;
+                    }
+                    let y = rect.center().y;
+                    let p = ui.painter();
+                    let wn = gn.size().x;
+                    p.galley(pos2(x, y - gn.size().y / 2.0), gn, pal.fg);
+                    p.galley(pos2(x + wn + 6.0, y - gr.size().y / 2.0), gr, pal.muted);
                 }
                 if !self.unreadable.is_empty() {
                     let shown: Vec<&str> = self.unreadable.iter().take(15).map(String::as_str).collect();
@@ -820,6 +900,51 @@ impl MackupApp {
                 }
             });
         });
+    }
+
+    /// The device button: a phone icon, the device name and a chevron; opens the device list.
+    fn device_picker(&mut self, ui: &mut Ui, pal: &Palette, st: &Settings) {
+        let name = self.session.as_ref().map(|s| s.device.name.clone()).unwrap_or_else(|| "No device".into());
+        let g = ui.painter().layout_no_wrap(elide(&name, 32), bold(st.font_size * 0.95), pal.fg);
+        let w = 12.0 + 12.0 + 8.0 + g.size().x + 10.0 + 10.0 + 12.0;
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, BAR_H), Sense::click());
+        let fill = if resp.hovered() { pal.raised } else { pal.control };
+        let p = ui.painter();
+        p.rect(rect, CornerRadius::same(st.r_ctrl()), fill, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+        paint_icon(p, Icon::Phone, pos2(rect.left() + 18.0, rect.center().y), pal.muted);
+        let tw = g.size().x;
+        p.galley(pos2(rect.left() + 32.0, rect.center().y - g.size().y / 2.0), g, pal.fg);
+        paint_chevron(p, pos2(rect.left() + 32.0 + tw + 14.0, rect.center().y), true, pal.muted);
+
+        let mut pick: Option<DeviceInfo> = None;
+        egui::Popup::menu(&resp).width(rect.width().max(260.0)).show(|ui| {
+            for d in &self.devices {
+                let on = self.session.as_ref().is_some_and(|s| s.device.id == d.id);
+                let label = format!("{}  ·  {}", d.name, d.proto.short());
+                let mut r = ui.selectable_label(on, label);
+                if let Some(n) = &d.note {
+                    r = r.on_hover_text(n);
+                }
+                if r.clicked() {
+                    pick = Some(d.clone());
+                }
+            }
+            if self.devices.is_empty() {
+                ui.label("No devices found");
+            }
+        });
+        if let Some(d) = pick {
+            self.connect(d, ui.ctx());
+        }
+    }
+
+    /// Hides or shows the left panel.
+    fn sidebar_toggle(&mut self, ui: &mut Ui, pal: &Palette, st: &Settings) {
+        let (icon, tip) = if self.settings.sidebar { (Icon::Expand, "Hide the side panel") } else { (Icon::Shrink, "Show the side panel") };
+        if icon_button(ui, pal, st, icon, tip).clicked() {
+            self.settings.sidebar = !self.settings.sidebar;
+            self.settings.save();
+        }
     }
 
     // ------------------------------------------------------------------ sidebar
@@ -1082,8 +1207,10 @@ impl MackupApp {
                 });
             ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
                 ui.add_space(12.0);
+                self.sidebar_toggle(ui, &pal, &st);
+                // Right to left: Detailed is added first so Compact shows on the left.
                 let mut detailed = self.settings.detailed;
-                if segmented(ui, &pal, &st, &[(true, "Detailed"), (false, "Compact")], &mut detailed, false) {
+                if icon_segmented(ui, &pal, &st, &[(true, Icon::GridLarge, "Detailed"), (false, Icon::GridSmall, "Compact")], &mut detailed) {
                     self.settings.detailed = detailed;
                     self.settings.save();
                 }
@@ -1352,6 +1479,7 @@ impl MackupApp {
             ui.label(RichText::new(title).font(bold(st.font_size * 1.7)));
             ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
                 ui.add_space(12.0);
+                self.sidebar_toggle(ui, &pal, &st);
                 if ui.add(soft_button(&pal, &st, "Reload")).clicked() {
                     nav = Some(self.path.len() - 1);
                 }
@@ -1502,7 +1630,7 @@ impl MackupApp {
                     ui.label(RichText::new(human_size(sel_bytes)).color(pal.muted));
                     ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
                         let can = self.session.is_some() && !self.items.is_empty();
-                        if ui.add_enabled(can, accent_button(&pal, &st, "Back up all…")).clicked() {
+                        if ui.add_enabled(can, accent_button(&pal, &st, "Backup All")).clicked() {
                             let all = self.items.clone();
                             self.open_export(&format!("Back up all {} items", thousands(all.len())), all, false);
                         }
@@ -1623,7 +1751,7 @@ impl MackupApp {
         let mut start = false;
         let mut close = false;
         let modal = egui::Modal::new(Id::unique("mackup-export-dialog"))
-            .frame(card(&pal, st.r_panel(), Margin::same(24)))
+            .frame(modal_card(&pal, st.r_panel()))
             .show(ctx, |ui| {
                 ui.set_width(480.0);
                 ui.label(RichText::new(&d.title).font(bold(st.font_size * 1.4)));
@@ -1724,7 +1852,7 @@ impl MackupApp {
         let mut apply_scale = false;
         let mut close = false;
         let modal = egui::Modal::new(Id::unique("mackup-settings"))
-            .frame(card(&pal, cur.r_panel(), Margin::same(24)))
+            .frame(modal_card(&pal, cur.r_panel()))
             .show(ctx, |ui| {
                 ui.set_width(520.0);
                 ui.label(RichText::new("Settings").font(bold(cur.font_size * 1.4)));
@@ -1838,9 +1966,9 @@ impl MackupApp {
                         close = true;
                     }
                     if ui.add(soft_button(&pal, &cur, "Reset to defaults").min_size(vec2(0.0, 40.0))).clicked() {
-                        let keep = (s.tile, s.detailed);
+                        let keep = (s.tile, s.detailed, s.sidebar);
                         s = Settings::default();
-                        (s.tile, s.detailed) = keep;
+                        (s.tile, s.detailed, s.sidebar) = keep;
                         fonts_changed = true;
                         apply_scale = true;
                     }
@@ -1901,31 +2029,37 @@ impl eframe::App for MackupApp {
         let bg = |m: Margin| Frame::new().fill(pal.bg).inner_margin(m);
 
         // Docked, always visible: sidebar (full height), then header and footer, then the viewer.
-        egui::Panel::left("sidebar")
+        // The sidebar slides in and out; its contents keep their full width while it moves.
+        let t = ctx.animate_bool_with_time(Id::unique("mackup-sidebar"), st.sidebar, 0.18);
+        if t > 0.0 {
+            egui::Panel::left("sidebar")
             .resizable(false)
             .show_separator_line(false)
-            .exact_size(SIDEBAR_W + st.gap)
-            .frame(bg(Margin { left: g, right: 0, top: g, bottom: g }))
+            .exact_size((SIDEBAR_W + st.gap) * t)
+            .frame(bg(Margin { left: (st.gap * t).round() as i8, right: 0, top: g, bottom: g }))
             .show(ui, |ui| {
                 // Painted by hand with an explicit content rect: the sidebar must never be wider
                 // than its panel, whatever its widgets ask for.
-                let outer = ui.max_rect().with_max_x(ui.max_rect().right() - 1.0);
+                let m = ui.max_rect();
+                let outer = Rect::from_min_max(pos2(m.right() - SIDEBAR_W, m.top()), pos2(m.right() - 1.0, m.bottom()));
+                ui.set_clip_rect(ui.clip_rect().intersect(m.with_min_x(ui.clip_rect().left())));
                 let radius = CornerRadius::same(st.r_panel());
                 let p = ui.painter();
                 p.add(Shadow { offset: [0, 8], blur: 24, spread: 0, color: pal.shadow }.as_shape(outer, radius));
                 p.rect(outer, radius, pal.panel, Stroke::new(1.0, pal.border), StrokeKind::Inside);
                 let inner = Rect::from_min_max(outer.min + vec2(18.0, 14.0), outer.max - vec2(18.0, 18.0));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(ELayout::top_down(Align::Min)));
-                child.set_clip_rect(outer.shrink(1.0));
+                child.set_clip_rect(outer.shrink(1.0).intersect(ui.clip_rect()));
                 self.sidebar(&mut child);
-                ui.allocate_rect(outer, Sense::hover());
+                ui.allocate_rect(outer.intersect(m), Sense::hover());
             });
+        }
         egui::Panel::top("header")
             .resizable(false)
             .show_separator_line(false)
             .frame(bg(Margin { left: g, right: g, top: g, bottom: 0 }))
             .show(ui, |ui| {
-                card(&pal, st.r_bar(), Margin { left: 12, right: 12, top: 10, bottom: 10 }).show(ui, |ui| {
+                card(&pal, st.r_bar(), Margin { left: 9, right: 9, top: 8, bottom: 8 }).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     self.header(ui);
                 });
