@@ -1399,8 +1399,13 @@ impl MackupApp {
         ui.interact(rect, Id::unique(("group-header", gi, stuck)), Sense::click());
         let p = ui.painter();
         // Background spans the full scroll width, so tiles never peek out beside it.
-        let bg = rect.with_max_x(ui.clip_rect().right());
-        p.rect_filled(bg.with_min_x(rect.left() - 1.0), CornerRadius::ZERO, pal.panel);
+        let mut bg = rect.with_max_x(ui.clip_rect().right()).with_min_x(rect.left() - 1.0);
+        if stuck {
+            // Pinned: cover everything above it too, up to the top of the visible area, so no
+            // sliver of the tiles scrolled underneath shows through.
+            bg.min.y = bg.min.y.min(ui.clip_rect().top());
+        }
+        p.rect_filled(bg, CornerRadius::ZERO, pal.panel);
         if stuck {
             p.hline(bg.x_range(), bg.bottom() - 0.5, Stroke::new(1.0, pal.border));
         }
