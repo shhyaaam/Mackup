@@ -37,7 +37,6 @@ fn apply_style(ctx: &egui::Context, pal: &Palette, st: &Settings) {
     ctx.set_theme(if pal.dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
     let fs = st.font_size;
     ctx.all_styles_mut(|style| {
-        style.visuals.handle_shape = egui::style::HandleShape::Circle;
         style.text_styles.insert(TextStyle::Body, FontId::proportional(fs));
         style.text_styles.insert(TextStyle::Button, FontId::proportional(fs));
         style.text_styles.insert(TextStyle::Small, FontId::proportional(fs * 0.85));
@@ -95,6 +94,86 @@ fn card(pal: &Palette, radius: u8, margin: Margin) -> Frame {
 
 fn section_label(ui: &mut Ui, pal: &Palette, st: &Settings, text: &str) {
     ui.label(RichText::new(text.to_uppercase()).font(bold(st.font_size * 0.82)).color(pal.muted));
+}
+
+/// A minimal flat slider: a thin track, the accent fill up to a vertical bar handle, and a
+/// clear gap after the handle before the unfilled track. Drag or click to set; arrow keys
+/// step it when focused.
+fn flat_slider(ui: &mut Ui, pal: &Palette, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f32, width: f32) -> Response {
+    const TRACK: f32 = 4.0;
+    const BAR_W: f32 = 4.0;
+    const GAP: f32 = 5.0;
+    let (lo, hi) = (*range.start(), *range.end());
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(width.max(40.0), 22.0), Sense::click_and_drag());
+    let (x0, x1) = (rect.left() + BAR_W / 2.0, rect.right() - BAR_W / 2.0);
+
+    let snap = |v: f32| (((v - lo) / step).round() * step + lo).clamp(lo, hi);
+    let mut new = *value;
+    if let Some(p) = resp.interact_pointer_pos() {
+        let t = ((p.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+        new = snap(lo + t * (hi - lo));
+    }
+    if resp.has_focus() {
+        let (l, r) = ui.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight)));
+        if l {
+            new = snap(new - step);
+        }
+        if r {
+            new = snap(new + step);
+        }
+    }
+    if new != *value {
+        *value = new;
+        resp.mark_changed();
+    }
+
+    if ui.is_rect_visible(rect) {
+        let t = ((*value - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let hx = x0 + t * (x1 - x0);
+        let cy = rect.center().y;
+        let p = ui.painter();
+        let active = resp.hovered() || resp.dragged() || resp.has_focus();
+        // Filled part, flush with the bar (drawn underneath it).
+        let fill_end = hx;
+        if fill_end > rect.left() {
+            p.rect_filled(
+                Rect::from_min_max(pos2(rect.left(), cy - TRACK / 2.0), pos2(fill_end, cy + TRACK / 2.0)),
+                CornerRadius::same(2),
+                pal.accent,
+            );
+        }
+        // Unfilled part, after a transparent gap.
+        let rest = hx + BAR_W / 2.0 + GAP;
+        if rest < rect.right() {
+            p.rect_filled(
+                Rect::from_min_max(pos2(rest, cy - TRACK / 2.0), pos2(rect.right(), cy + TRACK / 2.0)),
+                CornerRadius::same(2),
+                pal.raised,
+            );
+        }
+        // The handle: a vertical bar.
+        let h = if active { 20.0 } else { 16.0 };
+        p.rect_filled(Rect::from_center_size(pos2(hx, cy), vec2(BAR_W, h)), CornerRadius::same(2), pal.accent);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A flat slider with its value shown to the right, for the settings dialog.
+fn slider_row(
+    ui: &mut Ui,
+    pal: &Palette,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    fmt: impl Fn(f32) -> String,
+) -> Response {
+    ui.horizontal(|ui| {
+        let r = flat_slider(ui, pal, value, range, step, 200.0);
+        ui.add_space(6.0);
+        ui.label(RichText::new(fmt(*value)).color(pal.muted));
+        r
+    })
+    .inner
 }
 
 fn soft_button(pal: &Palette, st: &Settings, text: &str) -> Button<'static> {
@@ -916,8 +995,8 @@ impl MackupApp {
                 ui.label(RichText::new(format!("{} px", self.settings.tile as u32)).color(pal.muted).size(st.font_size * 0.85));
             });
         });
-        ui.spacing_mut().slider_width = ui.available_width() - 12.0;
-        let resp = ui.add(egui::Slider::new(&mut self.settings.tile, 100.0..=260.0).step_by(10.0).show_value(false).trailing_fill(true));
+        let w = ui.available_width() - 12.0;
+        let resp = flat_slider(ui, &pal, &mut self.settings.tile, 100.0..=260.0, 10.0, w);
         if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
             self.settings.save();
         }
@@ -1693,11 +1772,11 @@ impl MackupApp {
                     ui.end_row();
 
                     ui.label("Border radius");
-                    ui.add(egui::Slider::new(&mut s.radius, 0.0..=28.0).step_by(1.0).suffix(" px"));
+                    slider_row(ui, &pal, &mut s.radius, 0.0..=28.0, 1.0, |v| format!("{v:.0} px"));
                     ui.end_row();
 
                     ui.label("Panel gap");
-                    ui.add(egui::Slider::new(&mut s.gap, 0.0..=32.0).step_by(1.0).suffix(" px"));
+                    slider_row(ui, &pal, &mut s.gap, 0.0..=32.0, 1.0, |v| format!("{v:.0} px"));
                     ui.end_row();
                 });
 
@@ -1716,16 +1795,11 @@ impl MackupApp {
                     ui.end_row();
 
                     ui.label("Font size");
-                    ui.add(egui::Slider::new(&mut s.font_size, 10.0..=22.0).step_by(1.0).suffix(" px"));
+                    slider_row(ui, &pal, &mut s.font_size, 10.0..=22.0, 1.0, |v| format!("{v:.0} px"));
                     ui.end_row();
 
                     ui.label("UI scale");
-                    let resp = ui.add(
-                        egui::Slider::new(&mut s.ui_scale, 0.75..=2.0)
-                            .step_by(0.05)
-                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                            .custom_parser(|t| t.trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0)),
-                    );
+                    let resp = slider_row(ui, &pal, &mut s.ui_scale, 0.75..=2.0, 0.05, |v| format!("{:.0}%", v * 100.0));
                     // Apply the zoom once the slider is released, so it doesn't move under the cursor.
                     if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                         apply_scale = true;
