@@ -37,6 +37,7 @@ fn apply_style(ctx: &egui::Context, pal: &Palette, st: &Settings) {
     ctx.set_theme(if pal.dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
     let fs = st.font_size;
     ctx.all_styles_mut(|style| {
+        style.visuals.handle_shape = egui::style::HandleShape::Circle;
         style.text_styles.insert(TextStyle::Body, FontId::proportional(fs));
         style.text_styles.insert(TextStyle::Button, FontId::proportional(fs));
         style.text_styles.insert(TextStyle::Small, FontId::proportional(fs * 0.85));
