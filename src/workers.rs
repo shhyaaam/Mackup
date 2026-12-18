@@ -46,6 +46,9 @@ pub struct Session {
     /// Set when the device lists files but won't send any data, even after reconnecting.
     /// Apple's driver can get stuck like this; only unplugging the iPhone clears it.
     pub transfer_stuck: Arc<AtomicBool>,
+    /// Full-size viewer: requests and results (see `viewer.rs`).
+    pub view_tx: Sender<crate::viewer::ViewReq>,
+    pub view_rx: Receiver<crate::viewer::ViewMsg>,
     stop: Arc<AtomicBool>,
 }
 
@@ -95,7 +98,17 @@ impl Session {
                 .expect("spawn browse thread");
         }
 
-        Session { device, scan_rx, thumb_tx, thumb_rx, browse_tx, browse_rx, pause_thumbs, transfer_stuck, stop }
+        let (view_tx, view_req_rx) = unbounded();
+        let (view_res_tx, view_rx) = unbounded();
+        {
+            let (dev, stop, ctx) = (device.clone(), stop.clone(), ctx.clone());
+            thread::Builder::new()
+                .name("mackup-viewer".into())
+                .spawn(move || crate::viewer::thread(&dev, &stop, &view_req_rx, &view_res_tx, &ctx))
+                .expect("spawn viewer thread");
+        }
+
+        Session { device, scan_rx, thumb_tx, thumb_rx, browse_tx, browse_rx, pause_thumbs, transfer_stuck, view_tx, view_rx, stop }
     }
 }
 

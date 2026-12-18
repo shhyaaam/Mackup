@@ -8,6 +8,7 @@ mod model;
 mod probe;
 mod settings;
 mod source;
+mod viewer;
 mod workers;
 mod wpd;
 

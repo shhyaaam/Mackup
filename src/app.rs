@@ -26,6 +26,7 @@ use crate::settings::{
 };
 use crate::workers::{BrowseMsg, ScanMsg, Session};
 use crate::source::{self, DeviceInfo, Protocol};
+use crate::viewer::{ViewMsg, ViewReq};
 use crate::wpd;
 
 const SIDEBAR_W: f32 = 300.0;
@@ -513,6 +514,35 @@ Why not AFC: {n}"));
     r.on_hover_text(tip);
 }
 
+/// A round, translucent button for the dark viewer, with an icon painted by `icon`.
+fn round_button(ui: &mut Ui, r: Rect, id: &str, tip: &str, icon: impl FnOnce(&Painter, Pos2, Color32)) -> bool {
+    let resp = ui.interact(r, Id::unique(id), Sense::click());
+    let fill = if resp.is_pointer_button_down_on() {
+        Color32::from_white_alpha(70)
+    } else if resp.hovered() {
+        Color32::from_white_alpha(46)
+    } else {
+        Color32::from_white_alpha(22)
+    };
+    let p = ui.painter();
+    p.circle_filled(r.center(), r.width() / 2.0, fill);
+    icon(p, r.center(), Color32::from_gray(240));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked()
+}
+
+/// An on/off switch.
+fn toggle_switch(ui: &mut Ui, pal: &Palette, on: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
+    let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.12);
+    let track = if on { pal.accent } else { pal.raised };
+    let track = if resp.hovered() { track.lerp_to_gamma(Color32::WHITE, 0.08) } else { track };
+    let p = ui.painter();
+    p.rect(rect, CornerRadius::same(11), track, Stroke::new(1.0, if on { Color32::TRANSPARENT } else { pal.border }), StrokeKind::Inside);
+    let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
+    p.circle_filled(pos2(x, rect.center().y), 8.0, if on { Color32::WHITE } else { pal.fg });
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn thousands(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -560,6 +590,30 @@ enum Thumb {
     Failed,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum SettingsTab {
+    Appearance,
+    Text,
+    Export,
+}
+
+/// The full-size viewer: one photo or video, opened by double-clicking a tile.
+struct Viewer {
+    /// The item shown. Its position is looked up in the current view each frame, so the
+    /// arrows follow whatever filters and grouping are active.
+    id: String,
+    /// The decoded photo and its full resolution.
+    image: Option<(TextureHandle, [u32; 2])>,
+    /// Bytes read so far / total, while loading.
+    loading: Option<(u64, u64)>,
+    error: Option<String>,
+    /// For videos: shown after the file was handed to the default player.
+    note: Option<String>,
+}
+
+/// Recently viewed photos, so stepping back and forth doesn't reload them.
+const VIEW_CACHE: usize = 8;
+
 /// Filtered, sorted and grouped view of the library, rebuilt only when inputs change.
 #[derive(Default)]
 struct View {
@@ -597,6 +651,7 @@ pub struct MackupApp {
     pal: Palette,
     fonts: Vec<&'static str>,
     settings_open: bool,
+    settings_tab: SettingsTab,
 
     // Photos
     items: Vec<Item>,
@@ -614,6 +669,8 @@ pub struct MackupApp {
     dirty: bool,
     thumbs: HashMap<String, Thumb>,
     frame_no: u64,
+    viewer: Option<Viewer>,
+    view_cache: Vec<(String, TextureHandle, [u32; 2])>,
 
     // Files
     path: Vec<Item>,
@@ -642,6 +699,7 @@ fn poll_devices() -> Result<Vec<DeviceInfo>, String> {
 
 impl MackupApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        crate::viewer::clear_temp();
         let settings = Settings::load();
         let pal = Palette::from(&settings);
         settings::apply_fonts(&cc.egui_ctx, &settings.font);
@@ -657,6 +715,7 @@ impl MackupApp {
             pal,
             fonts: settings::available_fonts(),
             settings_open: false,
+            settings_tab: SettingsTab::Appearance,
             items: Vec::new(),
             scan: ScanState::Idle,
             unreadable: Vec::new(),
@@ -672,6 +731,8 @@ impl MackupApp {
             dirty: true,
             thumbs: HashMap::new(),
             frame_no: 0,
+            viewer: None,
+            view_cache: Vec::new(),
             path: vec![root_item("DEVICE")],
             listing: None,
             file_sel: HashMap::new(),
@@ -705,6 +766,8 @@ impl MackupApp {
     }
 
     fn connect(&mut self, device: DeviceInfo, ctx: &egui::Context) {
+        self.viewer = None;
+        self.view_cache.clear();
         let root = device.root_id();
         self.session = Some(Session::start(device, ctx.clone()));
         self.items.clear();
@@ -766,6 +829,35 @@ impl MackupApp {
                 }
             }
         }
+        let view_msgs: Vec<ViewMsg> = s.view_rx.try_iter().collect();
+        for msg in view_msgs {
+            let Some(v) = self.viewer.as_mut() else { continue };
+            match msg {
+                ViewMsg::Progress { id, done, total } if id == v.id => v.loading = Some((done, total)),
+                ViewMsg::Image { id, img, full } => {
+                    let tex = ctx.load_texture(format!("view-{id}"), img, TextureOptions::LINEAR);
+                    self.view_cache.retain(|(i, ..)| *i != id);
+                    self.view_cache.push((id.clone(), tex.clone(), full));
+                    if self.view_cache.len() > VIEW_CACHE {
+                        drop(self.view_cache.remove(0));
+                    }
+                    if id == v.id {
+                        v.image = Some((tex, full));
+                        v.loading = None;
+                    }
+                }
+                ViewMsg::Opened { id, path } if id == v.id => {
+                    v.loading = None;
+                    v.note = Some(format!("Opened in your default player (a copy in {})", path.parent().map(|p| p.display().to_string()).unwrap_or_default()));
+                }
+                ViewMsg::Error { id, error } if id == v.id => {
+                    v.loading = None;
+                    v.error = Some(error);
+                }
+                _ => {}
+            }
+        }
+        let Some(s) = &self.session else { return };
         let current = self.path.last().map(|i| i.id.clone()).unwrap_or_default();
         for msg in s.browse_rx.try_iter() {
             match msg {
@@ -1397,6 +1489,7 @@ impl MackupApp {
 
         let mut clicked: Option<(usize, egui::Modifiers)> = None;
         let mut group_toggle: Option<usize> = None;
+        let mut open_view: Option<String> = None;
         let mut requests: Vec<Item> = Vec::new();
         let frame_no = self.frame_no;
 
@@ -1508,6 +1601,9 @@ impl MackupApp {
                             if resp.clicked() {
                                 clicked = Some((pos, ui.input(|i| i.modifiers)));
                             }
+                            if resp.double_clicked() {
+                                open_view = Some(item.id.clone());
+                            }
                         }
                     }
                 }
@@ -1530,6 +1626,9 @@ impl MackupApp {
                     self.thumbs.insert(id, Thumb::Requested);
                 }
             }
+        }
+        if let Some(id) = open_view {
+            self.open_viewer(id);
         }
         if let Some(gi) = group_toggle {
             let range = self.view.groups[gi].1.clone();
@@ -1558,6 +1657,175 @@ impl MackupApp {
                     self.anchor = Some(pos);
                 }
             }
+        }
+    }
+
+    // ------------------------------------------------------------------ viewer
+
+    fn item_by_id(&self, id: &str) -> Option<&Item> {
+        self.items.iter().find(|i| i.id == id)
+    }
+
+    /// Show `id` in the viewer, loading the full-size photo unless it is cached.
+    fn open_viewer(&mut self, id: String) {
+        let Some(item) = self.item_by_id(&id).cloned() else { return };
+        let image = self.view_cache.iter().find(|(i, ..)| *i == id).map(|(_, t, f)| (t.clone(), *f));
+        let mut v = Viewer { id, image, loading: None, error: None, note: None };
+        if v.image.is_none() && item.kind == Kind::Image {
+            if let Some(s) = &self.session {
+                v.loading = Some((0, item.size));
+                let _ = s.view_tx.send(ViewReq { item, play: false });
+            }
+        }
+        self.viewer = Some(v);
+    }
+
+    fn play_video(&mut self) {
+        let Some(v) = self.viewer.as_mut() else { return };
+        let Some(item) = self.items.iter().find(|i| i.id == v.id).cloned() else { return };
+        if let Some(s) = &self.session {
+            v.error = None;
+            v.note = None;
+            v.loading = Some((0, item.size));
+            let _ = s.view_tx.send(ViewReq { item, play: true });
+        }
+    }
+
+    /// The full-window viewer. ←/→ step through the current view, Esc closes.
+    fn viewer_ui(&mut self, ctx: &egui::Context) {
+        let Some(v) = &self.viewer else { return };
+        let pal = self.pal;
+        let fs = self.settings.font_size;
+        let pos = self.view.order.iter().position(|&i| self.items[i].id == v.id);
+        let n = self.view.order.len();
+        let prev = pos.filter(|&p| p > 0).map(|p| self.items[self.view.order[p - 1]].id.clone());
+        let next = pos.filter(|&p| p + 1 < n).map(|p| self.items[self.view.order[p + 1]].id.clone());
+        let Some(item) = self.item_by_id(&v.id).cloned() else {
+            self.viewer = None;
+            return;
+        };
+
+        let (mut go, mut close, mut play) = (None::<String>, false, false);
+        ctx.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                close = true;
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                go = prev.clone();
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                go = next.clone();
+            }
+            if item.kind == Kind::Video
+                && (i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) || i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
+            {
+                play = true;
+            }
+        });
+
+        let screen = ctx.content_rect();
+        egui::Area::new(Id::unique("mackup-viewer"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                // Covers the whole window and takes every click, so nothing behind reacts.
+                let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                let p = ui.painter();
+                p.rect_filled(rect, CornerRadius::ZERO, Color32::from_gray(10));
+
+                // Top bar: name, details, position, close.
+                let white = Color32::from_gray(235);
+                let dim = Color32::from_gray(150);
+                p.text(rect.left_top() + vec2(28.0, 20.0), Align2::LEFT_TOP, &item.name, bold(fs * 1.15), white);
+                let mut details = vec![
+                    item.date.map(|d| d.format("%d %b %Y, %H:%M").to_string()).unwrap_or_else(|| "Unknown date".into()),
+                    human_size(item.size),
+                ];
+                if let Some((_, [w, h])) = &v.image {
+                    details.push(format!("{w} × {h}"));
+                }
+                if let Some(p0) = pos {
+                    details.push(format!("{} of {}", thousands(p0 + 1), thousands(n)));
+                }
+                p.text(rect.left_top() + vec2(28.0, 24.0 + fs * 1.4), Align2::LEFT_TOP, details.join("  ·  "), FontId::proportional(fs * 0.9), dim);
+
+                let close_r = Rect::from_center_size(pos2(rect.right() - 40.0, rect.top() + 40.0), vec2(40.0, 40.0));
+                if round_button(ui, close_r, "viewer-close", "Close (Esc)", |p, c, col| {
+                    let s = Stroke::new(2.0, col);
+                    p.line_segment([c + vec2(-7.0, -7.0), c + vec2(7.0, 7.0)], s);
+                    p.line_segment([c + vec2(7.0, -7.0), c + vec2(-7.0, 7.0)], s);
+                }) {
+                    close = true;
+                }
+
+                // The photo, fitted into the area between the bars and the arrows.
+                let area = Rect::from_min_max(rect.min + vec2(96.0, 84.0), rect.max - vec2(96.0, 40.0));
+                let thumb = match self.thumbs.get(&item.id) {
+                    Some(Thumb::Ready(t, _)) => Some(t.clone()),
+                    _ => None,
+                };
+                let shown = v.image.as_ref().map(|(t, _)| t.clone()).or(thumb);
+                let mut img_rect = area;
+                if let Some(tex) = &shown {
+                    let sz = tex.resolution_vec2();
+                    // Full photos fill the area; a thumbnail standing in is kept small-ish.
+                    let max_scale = if v.image.is_some() { f32::INFINITY } else { 3.0 };
+                    let scale = (area.width() / sz.x).min(area.height() / sz.y).min(max_scale);
+                    img_rect = Rect::from_center_size(area.center(), sz * scale);
+                    egui::Image::from_texture((tex.id(), sz)).corner_radius(CornerRadius::same(6)).paint_at(ui, img_rect);
+                }
+                let p = ui.painter();
+                if let Some((done, total)) = v.loading {
+                    let c = img_rect.center();
+                    p.rect_filled(Rect::from_center_size(c, vec2(220.0, 64.0)), CornerRadius::same(12), Color32::from_black_alpha(190));
+                    egui::Spinner::new().color(white).paint_at(ui, Rect::from_center_size(c - vec2(0.0, 10.0), vec2(20.0, 20.0)));
+                    let what = if item.kind == Kind::Video { "Copying to this PC" } else { "Loading" };
+                    let pct = if total > 0 { done * 100 / total } else { 0 };
+                    ui.painter().text(c + vec2(0.0, 16.0), Align2::CENTER_CENTER, format!("{what}… {pct}%"), FontId::proportional(fs * 0.85), white);
+                } else if item.kind == Kind::Video {
+                    let c = img_rect.center();
+                    let r = Rect::from_center_size(c, vec2(76.0, 76.0));
+                    if round_button(ui, r, "viewer-play", "Play in your default player (Enter)", |p, c, col| {
+                        p.add(Shape::convex_polygon(
+                            vec![c + vec2(-8.0, -13.0), c + vec2(15.0, 0.0), c + vec2(-8.0, 13.0)],
+                            col,
+                            Stroke::NONE,
+                        ));
+                    }) {
+                        play = true;
+                    }
+                }
+                let msg = v.error.as_ref().map(|e| (format!("Couldn't open: {e}"), pal.danger)).or_else(|| v.note.clone().map(|n| (n, dim)));
+                if let Some((text, col)) = msg {
+                    ui.painter().text(pos2(rect.center().x, rect.bottom() - 22.0), Align2::CENTER_CENTER, text, FontId::proportional(fs * 0.9), col);
+                }
+
+                // Previous / next.
+                let mid = rect.center().y;
+                if let Some(id) = &prev {
+                    let r = Rect::from_center_size(pos2(rect.left() + 48.0, mid), vec2(52.0, 52.0));
+                    if round_button(ui, r, "viewer-prev", "Previous (←)", |p, c, col| {
+                        p.add(Shape::line(vec![c + vec2(4.0, -10.0), c + vec2(-6.0, 0.0), c + vec2(4.0, 10.0)], Stroke::new(2.5, col)));
+                    }) {
+                        go = Some(id.clone());
+                    }
+                }
+                if let Some(id) = &next {
+                    let r = Rect::from_center_size(pos2(rect.right() - 48.0, mid), vec2(52.0, 52.0));
+                    if round_button(ui, r, "viewer-next", "Next (→)", |p, c, col| {
+                        p.add(Shape::line(vec![c + vec2(-4.0, -10.0), c + vec2(6.0, 0.0), c + vec2(-4.0, 10.0)], Stroke::new(2.5, col)));
+                    }) {
+                        go = Some(id.clone());
+                    }
+                }
+            });
+
+        if close {
+            self.viewer = None;
+        } else if let Some(id) = go {
+            self.open_viewer(id);
+        } else if play {
+            self.play_video();
         }
     }
 
@@ -1944,129 +2212,178 @@ impl MackupApp {
         let mut fonts_changed = false;
         let mut apply_scale = false;
         let mut close = false;
+        let mut tab = self.settings_tab;
+        let fonts = self.fonts.clone();
         let modal = egui::Modal::new(Id::unique("mackup-settings"))
-            .frame(modal_card(&pal, cur.r_panel()))
+            .frame(modal_card(&pal, cur.r_panel()).inner_margin(Margin::ZERO))
             .show(ctx, |ui| {
-                ui.set_width(520.0);
-                ui.label(RichText::new("Settings").font(bold(cur.font_size * 1.4)));
-                ui.add_space(8.0);
-
-                section_label(ui, &pal, &cur, "Appearance");
-                egui::Grid::new("appearance").num_columns(2).spacing([18.0, 12.0]).min_col_width(130.0).show(ui, |ui| {
-                    ui.label("Theme");
-                    segmented(ui, &pal, &cur, &[(ThemeMode::Dark, "Dark"), (ThemeMode::Light, "Light")], &mut s.theme, false);
-                    ui.end_row();
-
-                    ui.label("Shade");
-                    match s.theme {
-                        ThemeMode::Dark => {
-                            let opts: Vec<(usize, &str)> = DARK_LEVELS.iter().enumerate().map(|(i, (n, _))| (i, *n)).collect();
-                            segmented(ui, &pal, &cur, &opts, &mut s.dark_level, false);
-                        }
-                        ThemeMode::Light => {
-                            let opts: Vec<(usize, &str)> = LIGHT_LEVELS.iter().enumerate().map(|(i, (n, _))| (i, *n)).collect();
-                            segmented(ui, &pal, &cur, &opts, &mut s.light_level, false);
-                        }
+                let fs = cur.font_size;
+                let r = cur.r_panel();
+                let (rect, _) = ui.allocate_exact_size(vec2(740.0, 470.0), Sense::hover());
+                // Left panel: title and sections, on a darker background.
+                let left = rect.with_max_x(rect.left() + 190.0);
+                ui.painter().rect_filled(left, CornerRadius { nw: r, sw: r, ne: 0, se: 0 }, pal.well);
+                ui.painter().vline(left.right(), left.y_range(), Stroke::new(1.0, pal.border));
+                let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(left.shrink2(vec2(14.0, 20.0))).layout(ELayout::top_down(Align::Min)));
+                lui.add_space(2.0);
+                lui.label(RichText::new("   Settings").font(bold(fs * 1.3)));
+                lui.add_space(14.0);
+                for (t, name) in [(SettingsTab::Appearance, "Appearance"), (SettingsTab::Text, "Text"), (SettingsTab::Export, "Export")] {
+                    let (row, resp) = lui.allocate_exact_size(vec2(lui.available_width(), (fs * 2.4).max(32.0)), Sense::click());
+                    let on = tab == t;
+                    let fill = if on { pal.raised } else if resp.hovered() { pal.hover } else { Color32::TRANSPARENT };
+                    lui.painter().rect_filled(row, CornerRadius::same(cur.r_ctrl()), fill);
+                    if on {
+                        let bar = Rect::from_min_size(row.left_center() + vec2(0.0, -8.0), vec2(3.0, 16.0));
+                        lui.painter().rect_filled(bar, CornerRadius::same(2), pal.accent);
                     }
-                    ui.end_row();
-
-                    ui.label("Accent colour");
-                    ui.horizontal(|ui| {
-                        for c in ACCENT_PRESETS {
-                            let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
-                            let on = s.accent == c;
-                            ui.painter().circle_filled(r.center(), 11.0, c);
-                            if on {
-                                ui.painter().circle_stroke(r.center(), 13.0, Stroke::new(2.0, pal.fg));
-                            } else if resp.hovered() {
-                                ui.painter().circle_stroke(r.center(), 13.0, Stroke::new(1.0, pal.muted));
-                            }
-                            if resp.clicked() {
-                                s.accent = c;
-                            }
-                        }
-                        let mut rgb = [s.accent.r(), s.accent.g(), s.accent.b()];
-                        if ui.color_edit_button_srgb(&mut rgb).on_hover_text("Custom colour").changed() {
-                            s.accent = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("Border radius");
-                    slider_row(ui, &pal, &mut s.radius, 0.0..=28.0, 1.0, |v| format!("{v:.0} px"));
-                    ui.end_row();
-
-                    ui.label("Panel gap");
-                    slider_row(ui, &pal, &mut s.gap, 0.0..=32.0, 1.0, |v| format!("{v:.0} px"));
-                    ui.end_row();
-                });
-
-                ui.add_space(10.0);
-                section_label(ui, &pal, &cur, "Text");
-                egui::Grid::new("text").num_columns(2).spacing([18.0, 12.0]).min_col_width(130.0).show(ui, |ui| {
-                    ui.label("Font");
-                    egui::ComboBox::from_id_salt("font").selected_text(s.font.clone()).width(220.0).show_ui(ui, |ui| {
-                        for f in &self.fonts {
-                            if ui.selectable_label(s.font == *f, *f).clicked() && s.font != *f {
-                                s.font = f.to_string();
-                                fonts_changed = true;
-                            }
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("Font size");
-                    slider_row(ui, &pal, &mut s.font_size, 10.0..=22.0, 1.0, |v| format!("{v:.0} px"));
-                    ui.end_row();
-
-                    ui.label("UI scale");
-                    let resp = slider_row(ui, &pal, &mut s.ui_scale, 0.75..=2.0, 0.05, |v| format!("{:.0}%", v * 100.0));
-                    // Apply the zoom once the slider is released, so it doesn't move under the cursor.
-                    if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                        apply_scale = true;
+                    let font = if on { bold(fs) } else { FontId::proportional(fs) };
+                    lui.painter().text(row.left_center() + vec2(14.0, 0.0), Align2::LEFT_CENTER, name, font, if on { pal.fg } else { pal.muted });
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        tab = t;
                     }
-                    ui.end_row();
-                });
+                    lui.add_space(4.0);
+                }
 
-                ui.add_space(10.0);
-                section_label(ui, &pal, &cur, "Export");
-                egui::Grid::new("export").num_columns(2).spacing([18.0, 12.0]).min_col_width(130.0).show(ui, |ui| {
-                    ui.label("Default output folder");
-                    ui.vertical(|ui| {
-                        let text = s.output.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Ask every time".into());
-                        ui.add(egui::Label::new(RichText::new(text).color(pal.muted)).truncate());
-                        ui.horizontal(|ui| {
-                            if ui.add(soft_button(&pal, &cur, "Browse…")).clicked() {
-                                let mut dlg = rfd::FileDialog::new().set_title("Default folder for exports");
-                                if let Some(p) = &s.output {
-                                    dlg = dlg.set_directory(p);
+                // Right: the chosen section's options, then the buttons at the bottom right.
+                let right = rect.with_min_x(left.right() + 1.0).shrink2(vec2(28.0, 24.0));
+                let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(right).layout(ELayout::top_down(Align::Min)));
+                let ui = &mut rui;
+                let title = match tab {
+                    SettingsTab::Appearance => "Appearance",
+                    SettingsTab::Text => "Text",
+                    SettingsTab::Export => "Export",
+                };
+                ui.label(RichText::new(title).font(bold(fs * 1.15)));
+                ui.add_space(14.0);
+                let grid = |id: &str| egui::Grid::new(id.to_string()).num_columns(2).spacing([18.0, 16.0]).min_col_width(120.0);
+                match tab {
+                    SettingsTab::Appearance => {
+                        grid("appearance").show(ui, |ui| {
+                            ui.label("Theme");
+                            segmented(ui, &pal, &cur, &[(ThemeMode::Dark, "Dark"), (ThemeMode::Light, "Light")], &mut s.theme, false);
+                            ui.end_row();
+
+                            ui.label("Shade");
+                            match s.theme {
+                                ThemeMode::Dark => {
+                                    let opts: Vec<(usize, &str)> = DARK_LEVELS.iter().enumerate().map(|(i, (n, _))| (i, *n)).collect();
+                                    segmented(ui, &pal, &cur, &opts, &mut s.dark_level, false);
                                 }
-                                if let Some(p) = dlg.pick_folder() {
-                                    s.output = Some(p);
+                                ThemeMode::Light => {
+                                    let opts: Vec<(usize, &str)> = LIGHT_LEVELS.iter().enumerate().map(|(i, (n, _))| (i, *n)).collect();
+                                    segmented(ui, &pal, &cur, &opts, &mut s.light_level, false);
                                 }
                             }
-                            if ui.add_enabled(s.output.is_some(), soft_button(&pal, &cur, "Clear")).clicked() {
-                                s.output = None;
+                            ui.end_row();
+
+                            ui.label("Accent colour");
+                            ui.horizontal(|ui| {
+                                for c in ACCENT_PRESETS {
+                                    let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                                    let on = s.accent == c;
+                                    ui.painter().circle_filled(r.center(), 11.0, c);
+                                    if on {
+                                        ui.painter().circle_stroke(r.center(), 13.0, Stroke::new(2.0, pal.fg));
+                                    } else if resp.hovered() {
+                                        ui.painter().circle_stroke(r.center(), 13.0, Stroke::new(1.0, pal.muted));
+                                    }
+                                    if resp.clicked() {
+                                        s.accent = c;
+                                    }
+                                }
+                                let mut rgb = [s.accent.r(), s.accent.g(), s.accent.b()];
+                                if ui.color_edit_button_srgb(&mut rgb).on_hover_text("Custom colour").changed() {
+                                    s.accent = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("Border radius");
+                            slider_row(ui, &pal, &mut s.radius, 0.0..=28.0, 1.0, |v| format!("{v:.0} px"));
+                            ui.end_row();
+
+                            ui.label("Panel gap");
+                            slider_row(ui, &pal, &mut s.gap, 0.0..=32.0, 1.0, |v| format!("{v:.0} px"));
+                            ui.end_row();
+                        });
+                    }
+                    SettingsTab::Text => {
+                        grid("text").show(ui, |ui| {
+                            ui.label("Font");
+                            egui::ComboBox::from_id_salt("font").selected_text(s.font.clone()).width(220.0).show_ui(ui, |ui| {
+                                for f in &fonts {
+                                    if ui.selectable_label(s.font == *f, *f).clicked() && s.font != *f {
+                                        s.font = f.to_string();
+                                        fonts_changed = true;
+                                    }
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("Font size");
+                            slider_row(ui, &pal, &mut s.font_size, 10.0..=22.0, 1.0, |v| format!("{v:.0} px"));
+                            ui.end_row();
+
+                            ui.label("UI scale");
+                            let resp = slider_row(ui, &pal, &mut s.ui_scale, 0.75..=2.0, 0.05, |v| format!("{:.0}%", v * 100.0));
+                            // Apply the zoom once the slider is released, so it doesn't move under the cursor.
+                            if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                                apply_scale = true;
+                            }
+                            ui.end_row();
+                        });
+                    }
+                    SettingsTab::Export => {
+                        grid("export").show(ui, |ui| {
+                            ui.label("Ask where to save");
+                            ui.horizontal(|ui| {
+                                let ask = s.output.is_none();
+                                if toggle_switch(ui, &pal, ask).clicked() {
+                                    if ask {
+                                        // Turning it off needs a folder to use instead.
+                                        if let Some(p) = rfd::FileDialog::new().set_title("Default folder for exports").pick_folder() {
+                                            s.output = Some(p);
+                                        }
+                                    } else {
+                                        s.output = None;
+                                    }
+                                }
+                                ui.label(RichText::new(if ask { "Every time" } else { "Off: always use the folder below" }).color(pal.muted));
+                            });
+                            ui.end_row();
+
+                            if let Some(out) = s.output.clone() {
+                                ui.label("Default folder");
+                                ui.horizontal(|ui| {
+                                    if ui.add(soft_button(&pal, &cur, "Change…")).clicked() {
+                                        if let Some(p) = rfd::FileDialog::new().set_title("Default folder for exports").set_directory(&out).pick_folder() {
+                                            s.output = Some(p);
+                                        }
+                                    }
+                                    ui.add(egui::Label::new(RichText::new(out.display().to_string()).color(pal.muted)).truncate());
+                                });
+                                ui.end_row();
                             }
                         });
-                    });
-                    ui.end_row();
-                });
+                    }
+                }
 
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
-                    if ui.add(accent_button(&pal, &cur, "Done")).clicked() {
-                        close = true;
-                    }
-                    if ui.add(soft_button(&pal, &cur, "Reset to defaults").min_size(vec2(0.0, 40.0))).clicked() {
-                        let keep = (s.tile, s.detailed, s.sidebar);
-                        s = Settings::default();
-                        (s.tile, s.detailed, s.sidebar) = keep;
-                        fonts_changed = true;
-                        apply_scale = true;
-                    }
-                });
+                // Buttons, bottom right.
+                let bar = Rect::from_min_max(pos2(right.left(), right.bottom() - 40.0), right.max);
+                let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(ELayout::right_to_left(Align::Center)));
+                if action_button(&mut bui, &pal, &cur, "Done", true, true).clicked() {
+                    close = true;
+                }
+                if action_button(&mut bui, &pal, &cur, "Reset to defaults", false, true).clicked() {
+                    let keep = (s.tile, s.detailed, s.sidebar);
+                    s = Settings::default();
+                    (s.tile, s.detailed, s.sidebar) = keep;
+                    fonts_changed = true;
+                    apply_scale = true;
+                }
             });
+        self.settings_tab = tab;
         if modal.should_close() {
             close = true;
         }
@@ -2178,6 +2495,7 @@ impl eframe::App for MackupApp {
         });
         self.export_dialog(&ctx);
         self.settings_dialog(&ctx);
+        self.viewer_ui(&ctx);
     }
 }
 

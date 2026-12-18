@@ -33,6 +33,10 @@ Read-only guarantees:
   - Filter by date using the Year › Month › Day tree, and by type (photos / videos).
   - Click to select, Shift+click to select a range, or select a whole date group at once.
 - **Files view**: browse the device's file system and export any files or folders.
+- **Viewer**: double-click a photo or video to open it full size; **←/→** step through the
+  current view, **Esc** closes. Photos are decoded at full resolution (HEIC via Windows'
+  HEIF codec). Videos play in your default player from a temporary copy on this PC
+  (`%TEMP%\Mackupiewer`, cleared when Mackup starts); the phone is still only read.
 - **Export** (*Backup All*, *Export Selected*):
   - **ZIP**: a single archive. Entries are *stored*, not recompressed, because photos are
     already compressed and this keeps the export as fast as the disk can write.
@@ -151,6 +155,7 @@ Everything they do on the phone is read only; exports go to the given folder.
 | `src/afc.rs` | Read-only AFC access over usbmux/lockdown (`idevice` crate): list, stat, stream, header reads, Photos thumbnails. |
 | `src/wpd.rs` | Read-only Windows Portable Devices (COM) access: enumerate, list, read properties, stream files. |
 | `src/workers.rs` | Background scan, thumbnail and file-browser threads (one device connection each). |
+| `src/viewer.rs` | Full-size viewer worker: reads one file, decodes it (image crate, or WIC for HEIC), or copies a video for playback. |
 | `src/export.rs` | The export engine: pipelined, verified, retried and atomic. |
 | `src/model.rs` | Data types, date grouping, naming helpers. |
 | `src/app.rs` | egui UI: docked panels, photo grid, Files browser, export and settings dialogs. |
