@@ -160,6 +160,7 @@ Everything they do on the phone is read only; exports go to the given folder.
 | `src/model.rs` | Data types, date grouping, naming helpers. |
 | `src/app.rs` | egui UI: docked panels, photo grid, Files browser, export and settings dialogs. |
 | `src/settings.rs` | Settings (load/save), the palette derived from theme + shade + accent, and font loading. |
+| `assets/mackup.svg`, `build.rs` | The app icon ("Photo Drop"); `build.rs` renders it to the window icon, the sidebar logo and the exe's `.ico`. |
 | `src/probe.rs` | `--probe` self-test. |
 
 ## License

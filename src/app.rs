@@ -650,6 +650,8 @@ pub struct MackupApp {
     settings: Settings,
     pal: Palette,
     fonts: Vec<&'static str>,
+    /// The app icon, drawn next to the name in the sidebar.
+    logo: TextureHandle,
     settings_open: bool,
     settings_tab: SettingsTab,
 
@@ -714,6 +716,13 @@ impl MackupApp {
             settings,
             pal,
             fonts: settings::available_fonts(),
+            logo: {
+                let img = image::load_from_memory(include_bytes!(concat!(env!("OUT_DIR"), "/icon-64.png")))
+                    .expect("bundled logo")
+                    .to_rgba8();
+                let size = [img.width() as usize, img.height() as usize];
+                cc.egui_ctx.load_texture("mackup-logo", egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), TextureOptions::LINEAR)
+            },
             settings_open: false,
             settings_tab: SettingsTab::Appearance,
             items: Vec::new(),
@@ -1081,7 +1090,12 @@ impl MackupApp {
         ui.spacing_mut().item_spacing.y = 10.0;
         // The logo.
         ui.add_space(4.0);
-        ui.label(RichText::new("Mackup").font(bold(st.font_size * 1.45)).color(pal.accent_text));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let side = (st.font_size * 2.2).round();
+            ui.add(egui::Image::from_texture((self.logo.id(), vec2(side, side))).fit_to_exact_size(vec2(side, side)));
+            ui.label(RichText::new("Mackup").font(bold(st.font_size * 1.45)).color(pal.fg));
+        });
         ui.add_space(8.0);
 
         match self.tab {
