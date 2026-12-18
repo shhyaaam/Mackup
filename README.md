@@ -25,7 +25,7 @@ to any folder as a ZIP archive or as the original files.
 |---|---|
 | Throughput | The device reader and the disk writer run on separate threads joined by a bounded ~64 MB pipeline, so USB and disk work overlap. Reads use multi-MB requests. Thumbnail loading pauses during an export. |
 | Partial files | Originals are written as `*.mackup-part`, then fsynced and renamed. A ZIP is built as `*.zip.part` and renamed only once complete. |
-| Transfer errors | Each file's byte count is checked against the size the device reports. Failed or short reads are retried 3 times, with a reconnect after the 2nd failure. A failed ZIP entry is rolled back. |
+| Transfer errors | Each file's byte count is checked against the size the device reports. Failed or short reads are retried 3 times, with a reconnect after the 2nd failure. A failed ZIP entry is rolled back. Files the iPhone reports as busy (`0x800700AA`) are set aside and retried after the rest, after 10, 20 and 30 s pauses. |
 | Re-running a backup | When exporting originals, files already present with the same size are skipped (incremental backup). |
 | Cancel | A cancelled ZIP is still finalised as a valid `(partial).zip`. |
 | Errors | Anything that failed is listed in `Mackup errors <time>.txt` in the destination folder. |
@@ -73,6 +73,15 @@ cargo run --release -- --bench-read                    # raw USB read throughput
 | Library scan, first time after plugging in | ~5 min. Apple's driver loads each folder's metadata from the phone; photos appear progressively while it runs |
 | Parallel readers | no gain (1 reader: 25.5 MB/s, 3 readers: 23.1 MB/s), so the exporter uses one pipelined reader |
 
+## Measured on a second iPhone (5,064 items, 30.1 GB)
+
+| | |
+|---|---|
+| Raw read speed | 27-35 MB/s with one reader; 2-3 readers no faster |
+| Export speed | ZIP 19.3 MB/s, originals 33.9 MB/s |
+| ZIP check | every entry read back with a correct CRC |
+| Library scan, first time after plugging in | 6.6 min |
+
 ## Notes on Apple's Windows driver
 
 - **Keep the iPhone unlocked.** A locked phone makes the driver stall requests or abort them
@@ -84,6 +93,8 @@ cargo run --release -- --bench-read                    # raw USB read throughput
 - **Thumbnails come in sensor orientation, with no EXIF tag.** Mackup shows them immediately,
   then, once the scan has finished, reads each visible photo's original to learn its EXIF
   orientation and rotates the tile.
+- **A file just read on one connection is briefly "in use" on another** (`0x800700AA`), for
+  tens of seconds. Mackup defers those files to the end of the export instead of failing them.
 
 ## Code layout
 

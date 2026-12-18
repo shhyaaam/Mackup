@@ -231,6 +231,10 @@ fn run(job: &Job, p: &Progress, notify: &(impl Fn() + Send + Sync)) -> Result<Ou
 
 /// Pull every planned file off the device and stream it to the writer. Returns true if
 /// the writer went away (a fatal write error).
+///
+/// Apple's driver refuses a file with "resource is in use" (0x800700AA) for a while after
+/// another connection has read it (the thumbnail worker reads originals for orientation).
+/// Such files are set aside and retried after the rest, with growing pauses in between.
 fn read_loop(
     job: &Job,
     p: &Progress,
@@ -240,85 +244,148 @@ fn read_loop(
     errors: &Mutex<Vec<String>>,
     notify: &(impl Fn() + Send + Sync),
 ) -> bool {
-    let mut write_failed = false;
-    'files: for f in plan {
-        if p.cancel.load(Ordering::Relaxed) {
+    let mut pending: Vec<&Planned> = plan.iter().collect();
+    // Pauses before each retry round of files the device reported as busy.
+    let rounds = [0u64, 10, 20, 30];
+    for (round, wait) in rounds.iter().enumerate() {
+        if pending.is_empty() || p.cancel.load(Ordering::Relaxed) {
             break;
         }
-        p.set_current(f.item.name.clone());
-        notify();
-
-        // Incremental: an original already present with the same size is up to date.
-        if job.format == Format::Originals && f.item.size > 0 {
-            let target = job.dest.join(&f.rel);
-            if fs::metadata(&target).map(|m| m.len() == f.item.size).unwrap_or(false) {
-                p.skipped_files.fetch_add(1, Ordering::Relaxed);
-                p.done_bytes.fetch_add(f.item.size, Ordering::Relaxed);
-                continue;
+        if *wait > 0 {
+            p.set_current(format!("Waiting for the iPhone to release {} busy file(s)…", pending.len()));
+            notify();
+            if !sleep_unless_cancelled(p, Duration::from_secs(*wait)) {
+                break;
             }
+            let _ = dev.reconnect();
         }
-
-        let mut last_err = String::new();
-        let mut last_short: Option<u64> = None;
-        for attempt in 1..=4u32 {
+        let last_round = round + 1 == rounds.len();
+        let mut busy = Vec::new();
+        for f in pending {
             if p.cancel.load(Ordering::Relaxed) {
-                break 'files;
+                return false;
             }
-            if tx.send(Msg::Begin { rel: f.rel.clone(), size: f.item.size, date: f.item.date }).is_err() {
-                write_failed = true;
-                break 'files;
-            }
-            let mut sent = 0u64;
-            let res = dev.dev().read_file(&f.item.id, &p.cancel, |b| {
-                tx.send(Msg::Chunk(b.to_vec())).map_err(|_| anyhow!("writer stopped"))?;
-                sent += b.len() as u64;
-                p.done_bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
-                Ok(())
-            });
-            let verdict = match res {
-                // A short read is retried. If two attempts return the same byte count it is
-                // what the device actually serves (e.g. an on-the-fly format conversion), so
-                // accept it.
-                Ok(n) if f.item.size > 0 && n < f.item.size && last_short != Some(n) => {
-                    last_short = Some(n);
-                    Err(format!("short read: got {n} of {} bytes", f.item.size))
-                }
-                Ok(_) => Ok(()),
-                Err(e) => Err(format!("{e:#}")),
-            };
-            match verdict {
-                Ok(()) => {
-                    if tx.send(Msg::End { ok: true }).is_err() {
-                        write_failed = true;
-                        break 'files;
-                    }
-                    // Keep the byte counter honest when the device served a different size.
-                    let diff = sent as i64 - f.item.size as i64;
-                    if diff > 0 {
-                        p.total_bytes.fetch_add(diff as u64, Ordering::Relaxed);
-                    } else if diff < 0 {
-                        p.total_bytes.fetch_sub((-diff) as u64, Ordering::Relaxed);
-                    }
-                    continue 'files;
-                }
-                Err(e) => {
-                    let _ = tx.send(Msg::End { ok: false });
-                    p.done_bytes.fetch_sub(sent, Ordering::Relaxed);
-                    last_err = e;
-                    if p.cancel.load(Ordering::Relaxed) {
-                        break 'files;
-                    }
-                    thread::sleep(Duration::from_millis(400 * attempt as u64));
-                    // The connection may be wedged after a lock or USB hiccup; reopen it.
-                    let _ = dev.reconnect();
+            match fetch_one(job, p, dev, f, &tx, notify) {
+                Fetch::Done => {}
+                Fetch::WriterGone => return true,
+                Fetch::Cancelled => return false,
+                Fetch::Busy(_) if !last_round => busy.push(f),
+                Fetch::Busy(e) | Fetch::Failed(e) => {
+                    p.failed_files.fetch_add(1, Ordering::Relaxed);
+                    p.done_bytes.fetch_add(f.item.size, Ordering::Relaxed); // keep the progress bar moving
+                    errors.lock().unwrap().push(format!("{}: {}", f.rel, e));
                 }
             }
         }
-        p.failed_files.fetch_add(1, Ordering::Relaxed);
-        p.done_bytes.fetch_add(f.item.size, Ordering::Relaxed); // keep the progress bar moving
-        errors.lock().unwrap().push(format!("{}: {}", f.rel, last_err));
+        pending = busy;
     }
-    write_failed
+    false
+}
+
+enum Fetch {
+    Done,
+    Busy(String),
+    Failed(String),
+    Cancelled,
+    WriterGone,
+}
+
+fn is_busy(err: &str) -> bool {
+    err.contains("0x800700AA")
+}
+
+fn sleep_unless_cancelled(p: &Progress, total: Duration) -> bool {
+    let until = Instant::now() + total;
+    while Instant::now() < until {
+        if p.cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
+/// Copy one file, retrying transient failures. A "busy" answer returns at once so the
+/// caller can come back to the file later instead of blocking the whole export.
+fn fetch_one(
+    job: &Job,
+    p: &Progress,
+    dev: &mut Conn,
+    f: &Planned,
+    tx: &Sender<Msg>,
+    notify: &(impl Fn() + Send + Sync),
+) -> Fetch {
+    p.set_current(f.item.name.clone());
+    notify();
+
+    // Incremental: an original already present with the same size is up to date.
+    if job.format == Format::Originals && f.item.size > 0 {
+        let target = job.dest.join(&f.rel);
+        if fs::metadata(&target).map(|m| m.len() == f.item.size).unwrap_or(false) {
+            p.skipped_files.fetch_add(1, Ordering::Relaxed);
+            p.done_bytes.fetch_add(f.item.size, Ordering::Relaxed);
+            return Fetch::Done;
+        }
+    }
+
+    let mut last_err = String::new();
+    let mut last_short: Option<u64> = None;
+    for attempt in 1..=4u32 {
+        if p.cancel.load(Ordering::Relaxed) {
+            return Fetch::Cancelled;
+        }
+        if tx.send(Msg::Begin { rel: f.rel.clone(), size: f.item.size, date: f.item.date }).is_err() {
+            return Fetch::WriterGone;
+        }
+        let mut sent = 0u64;
+        let res = dev.dev().read_file(&f.item.id, &p.cancel, |b| {
+            tx.send(Msg::Chunk(b.to_vec())).map_err(|_| anyhow!("writer stopped"))?;
+            sent += b.len() as u64;
+            p.done_bytes.fetch_add(b.len() as u64, Ordering::Relaxed);
+            Ok(())
+        });
+        let verdict = match res {
+            // A short read is retried. If two attempts return the same byte count it is
+            // what the device actually serves (e.g. an on-the-fly format conversion), so
+            // accept it.
+            Ok(n) if f.item.size > 0 && n < f.item.size && last_short != Some(n) => {
+                last_short = Some(n);
+                Err(format!("short read: got {n} of {} bytes", f.item.size))
+            }
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        match verdict {
+            Ok(()) => {
+                if tx.send(Msg::End { ok: true }).is_err() {
+                    return Fetch::WriterGone;
+                }
+                // Keep the byte counter honest when the device served a different size.
+                let diff = sent as i64 - f.item.size as i64;
+                if diff > 0 {
+                    p.total_bytes.fetch_add(diff as u64, Ordering::Relaxed);
+                } else if diff < 0 {
+                    p.total_bytes.fetch_sub((-diff) as u64, Ordering::Relaxed);
+                }
+                return Fetch::Done;
+            }
+            Err(e) => {
+                let _ = tx.send(Msg::End { ok: false });
+                p.done_bytes.fetch_sub(sent, Ordering::Relaxed);
+                if p.cancel.load(Ordering::Relaxed) {
+                    return Fetch::Cancelled;
+                }
+                if is_busy(&e) {
+                    return Fetch::Busy(e);
+                }
+                last_err = e;
+                thread::sleep(Duration::from_millis(400 * attempt as u64));
+                // The connection may be wedged after a lock or USB hiccup; reopen it.
+                let _ = dev.reconnect();
+            }
+        }
+    }
+    Fetch::Failed(last_err)
 }
 
 fn collect(dev: &mut Conn, folder: &Item, rel: &str, out: &mut Vec<(Item, String)>, p: &Progress) -> Result<()> {
