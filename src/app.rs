@@ -677,16 +677,18 @@ fn option_cards<T: Copy + PartialEq>(
     picked
 }
 
-/// The footer's "Clear selection": a small soft button with an ✕, shown next to the count.
+/// The footer's "Clear selection": a small red-tinted button with an ✕, shown next to the count.
 fn clear_button(ui: &mut Ui, pal: &Palette, st: &Settings) -> bool {
     ui.add_space(6.0);
     let fs = st.font_size * 0.92;
     let g = ui.painter().layout_no_wrap("Clear selection".into(), FontId::proportional(fs), pal.fg);
     let (rect, resp) = ui.allocate_exact_size(vec2(12.0 + 10.0 + 8.0 + g.size().x + 12.0, 30.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    let (fill, col) = if resp.hovered() { (pal.raised, pal.fg) } else { (pal.control, pal.muted) };
+    // Error-themed: a red tint that deepens on hover.
+    let col = pal.danger;
+    let (fill, edge) = if resp.hovered() { (col.gamma_multiply(0.24), col.gamma_multiply(0.7)) } else { (col.gamma_multiply(0.12), col.gamma_multiply(0.4)) };
     let p = ui.painter();
-    p.rect(rect, CornerRadius::same(st.r_ctrl()), fill, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+    p.rect(rect, CornerRadius::same(st.r_ctrl()), fill, Stroke::new(1.0, edge), StrokeKind::Inside);
     let c = pos2(rect.left() + 17.0, rect.center().y);
     let s = Stroke::new(1.5, col);
     p.line_segment([c + vec2(-4.0, -4.0), c + vec2(4.0, 4.0)], s);
