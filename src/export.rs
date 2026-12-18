@@ -56,6 +56,28 @@ pub struct Job {
     pub dest: PathBuf,
     pub format: Format,
     pub layout: Layout,
+    /// ZIP: the archive's file name (without `.zip`). Originals: a folder created inside
+    /// `dest` for the files; empty puts them straight into `dest`.
+    pub name: String,
+}
+
+/// The name the export dialog suggests: a dated archive name for ZIP, the device's name
+/// for originals (a stable folder, so running the backup again only adds new files).
+pub fn default_name(format: Format, device: &str) -> String {
+    match format {
+        Format::Zip => format!("Mackup {} {}", device, Local::now().format("%Y-%m-%d")),
+        Format::Originals => device.to_string(),
+    }
+}
+
+/// Where the export will be written, for showing in the dialog.
+pub fn output_path(dest: &Path, format: Format, name: &str) -> PathBuf {
+    let name = name.trim();
+    match format {
+        Format::Zip => dest.join(format!("{}.zip", sanitize(if name.is_empty() { "Mackup" } else { name }))),
+        Format::Originals if name.is_empty() => dest.to_path_buf(),
+        Format::Originals => dest.join(sanitize(name)),
+    }
 }
 
 #[derive(Default)]
@@ -178,10 +200,13 @@ fn run(job: &Job, p: &Progress, notify: &(impl Fn() + Send + Sync)) -> Result<Ou
     let stamp = Local::now().format("%Y-%m-%d %H%M%S").to_string();
     let (tx, rx) = bounded::<Msg>(32);
     let (sink, output) = match job.format {
-        Format::Originals => (Sink::Files { root: job.dest.clone(), cur: None }, job.dest.clone()),
+        Format::Originals => {
+            let root = output_path(&job.dest, job.format, &job.name);
+            fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+            (Sink::Files { root: root.clone(), cur: None }, root)
+        }
         Format::Zip => {
-            let base = sanitize(&format!("Mackup {} {}", job.device.name, stamp));
-            let final_path = unique_path(&job.dest.join(format!("{base}.zip")));
+            let final_path = unique_path(&output_path(&job.dest, job.format, &job.name));
             let part = final_path.with_extension("zip.part");
             let f = File::create(&part).with_context(|| format!("creating {}", part.display()))?;
             let zip = ZipWriter::new(BufWriter::with_capacity(8 << 20, f));

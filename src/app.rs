@@ -791,6 +791,11 @@ struct ExportDialog {
     layout: Layout,
     from_files: bool,
     dest: Option<PathBuf>,
+    device: String,
+    /// The ZIP file name or the originals' folder name.
+    name: String,
+    /// The user typed a name: keep it when switching format.
+    name_edited: bool,
 }
 
 pub struct MackupApp {
@@ -1234,6 +1239,7 @@ impl MackupApp {
     }
 
     fn open_export(&mut self, title: &str, sources: Vec<Item>, from_files: bool) {
+        let device = self.session.as_ref().map(|s| s.device.name.clone()).unwrap_or_default();
         self.dialog = Some(ExportDialog {
             title: title.into(),
             sources,
@@ -1241,6 +1247,9 @@ impl MackupApp {
             layout: if from_files { Layout::KeepFolders } else { Layout::Dated },
             from_files,
             dest: self.settings.output.clone().or_else(|| self.last_dest.clone()),
+            name: export::default_name(Format::Zip, &device),
+            device,
+            name_edited: false,
         });
     }
 
@@ -2428,6 +2437,9 @@ impl MackupApp {
                 ];
                 if let Some(v) = option_cards(ui, &pal, &st, &formats, d.format) {
                     d.format = v;
+                    if !d.name_edited {
+                        d.name = export::default_name(v, &d.device);
+                    }
                 }
                 ui.add_space(12.0);
 
@@ -2476,6 +2488,45 @@ impl MackupApp {
                             });
                         });
                     });
+                ui.add_space(12.0);
+
+                let zip = d.format == Format::Zip;
+                section_label(ui, &pal, &st, if zip { "File name" } else { "Folder name" });
+                Frame::new()
+                    .fill(pal.well)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(st.r_ctrl()))
+                    .inner_margin(Margin::symmetric(12, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let suffix_w = if zip { 40.0 } else { 0.0 };
+                            let hint = if zip { "Archive name" } else { "Leave empty to save straight into the destination" };
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut d.name)
+                                    .frame(egui::Frame::NONE)
+                                    .margin(Margin::ZERO)
+                                    .align(Align2::LEFT_CENTER)
+                                    .hint_text(hint)
+                                    .desired_width(ui.available_width() - suffix_w),
+                            );
+                            if r.changed() {
+                                d.name_edited = true;
+                            }
+                            if zip {
+                                ui.label(RichText::new(".zip").color(pal.muted));
+                            }
+                        });
+                    });
+                if let Some(dest) = &d.dest {
+                    let out = export::output_path(dest, d.format, &d.name);
+                    let note = if zip { "Saves as" } else { "Saves into" };
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(format!("{note} {}", out.display())).color(pal.muted).size(st.font_size * 0.88))
+                            .truncate(),
+                    );
+                }
                 ui.add_space(20.0);
 
                 ui.with_layout(ELayout::right_to_left(Align::Center), |ui| {
@@ -2500,6 +2551,7 @@ impl MackupApp {
                     dest,
                     format: d.format,
                     layout: d.layout,
+                    name: d.name.trim().to_string(),
                 };
                 let c = ctx.clone();
                 s.pause_thumbs.store(true, Ordering::Relaxed);

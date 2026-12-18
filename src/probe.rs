@@ -158,7 +158,7 @@ pub fn run(out: PathBuf, args: &[String]) -> Result<()> {
     let sample: Vec<_> = media.iter().take(60).cloned().collect();
     let sample_bytes: u64 = sample.iter().map(|m| m.size).sum();
     for (format, layout) in [(Format::Zip, Layout::Dated), (Format::Originals, Layout::Dated), (Format::Originals, Layout::Dated)] {
-        let job = Job { device: d.clone(), sources: sample.clone(), dest: out.clone(), format, layout };
+        let job = Job { device: d.clone(), sources: sample.clone(), dest: out.clone(), format, layout, name: crate::export::default_name(format, &d.name) };
         let p = export::start(job, || {});
         while !p.finished.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(50));
